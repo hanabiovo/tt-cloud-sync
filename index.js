@@ -151,6 +151,7 @@ const state = {
     scopeSearch: '',
     nativeAutoSyncEnabled: false,
     focusPullTimer: null,
+    nativePopupObserver: null,
     unlistenSyncJob: null,
 };
 
@@ -478,6 +479,56 @@ async function refreshServerAndCatalog() {
     renderAll();
 }
 
+// -------------------- Suppress Native TT-Sync Progress Modal --------------------
+
+function isNativeSyncProgressElement(el) {
+    if (!(el instanceof Element)) return false;
+    if (el.closest('.ttcs-backdrop') || el.classList.contains('ttcs-backdrop')) return false;
+    const text = el.textContent || '';
+    return text.includes('TT-Sync progress')
+        || (text.includes('Phase:') && text.includes('Bytes:'));
+}
+
+function suppressMatchingNativePopups() {
+    const candidates = document.querySelectorAll('dialog.popup, .popup, .popup_outer, #shadow_popup');
+    candidates.forEach((el) => {
+        if (isNativeSyncProgressElement(el)) {
+            el.classList.add('ttcs-suppressed-popup');
+        }
+    });
+}
+
+function startSuppressingNativeProgressPopup() {
+    suppressMatchingNativePopups();
+    if (state.nativePopupObserver) return;
+    state.nativePopupObserver = new MutationObserver(() => {
+        suppressMatchingNativePopups();
+    });
+    state.nativePopupObserver.observe(document.body, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+    });
+}
+
+function stopSuppressingNativeProgressPopup() {
+    setTimeout(() => {
+        if (state.isSyncing) return;
+        if (state.nativePopupObserver) {
+            state.nativePopupObserver.disconnect();
+            state.nativePopupObserver = null;
+        }
+        document.querySelectorAll('.ttcs-suppressed-popup').forEach((el) => {
+            try {
+                if (typeof el.close === 'function' && el.open) el.close();
+            } catch {
+                // ignore
+            }
+            el.classList.remove('ttcs-suppressed-popup');
+        });
+    }, 450);
+}
+
 // -------------------- Core Sync Engine --------------------
 
 async function runSingleOperation(direction, server) {
@@ -626,6 +677,7 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
     if (isManual) state.lastSyncBanner = null;
     state.statusTone = 'syncing';
     state.statusText = action === 'pull' ? '拉取中' : action === 'push' ? '上传中' : '对齐中';
+    startSuppressingNativeProgressPopup();
     renderAll();
 
     try {
@@ -730,6 +782,7 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
         state.isSyncing = false;
         state.activeDirection = null;
         state.progress = null;
+        stopSuppressingNativeProgressPopup();
         renderAll();
     }
 }

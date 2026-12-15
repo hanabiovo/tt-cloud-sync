@@ -556,6 +556,15 @@
     display: none;
 }
 
+/* Suppress TT native "TT-Sync progress" modal while tt-cloud-sync is driving sync */
+.ttcs-suppressed-popup,
+.ttcs-suppressed-popup::backdrop {
+    display: none !important;
+    opacity: 0 !important;
+    visibility: hidden !important;
+    pointer-events: none !important;
+}
+
 .ttcs-drawer-box {
     display: flex;
     flex-direction: column;
