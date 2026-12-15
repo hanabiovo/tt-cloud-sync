@@ -4,7 +4,9 @@
 const STORAGE_CONFIG_KEY = 'tt_cloud_sync_config_v1';
 const STORAGE_LOGS_KEY = 'tt_cloud_sync_logs_v1';
 const MAX_LOGS = 10;
-const FOCUS_PULL_COOLDOWN_MS = 15_000;
+const FOCUS_PULL_COOLDOWN_MS = 20_000;
+const FOCUS_NETWORK_WAKE_DELAY_MS = 1_800;
+const AUTO_RETRY_DELAY_MS = 4_000;
 
 const PHASE_LABELS = {
     Scanning: '扫描文件',
@@ -147,6 +149,8 @@ const state = {
     lastError: '',
     lastSyncBanner: null,
     scopeSearch: '',
+    nativeAutoSyncEnabled: false,
+    focusPullTimer: null,
     unlistenSyncJob: null,
 };
 
@@ -432,10 +436,12 @@ async function refreshServerAndCatalog() {
     }
 
     try {
-        const [servers, catalog] = await Promise.all([
+        const [servers, catalog, nativeAuto] = await Promise.all([
             tauriInvoke('tt_sync_list_servers'),
             tauriInvoke('sync_get_dataset_catalog').catch(() => null),
+            tauriInvoke('sync_automation_get_config').catch(() => null),
         ]);
+        state.nativeAutoSyncEnabled = Boolean(nativeAuto?.enabled);
         state.servers = Array.isArray(servers) ? servers : [];
         if (catalog) {
             state.catalog = catalog;
@@ -551,7 +557,7 @@ function summarizeReport(direction, report, files, triggerLabel) {
     return { ok: true, filesTotal: 0, bytesTotal: 0, files };
 }
 
-async function handlePostPullRefresh(pulledCount, pulledPaths) {
+async function handlePostPullRefresh(pulledCount, pulledPaths, silent = false) {
     if (pulledCount <= 0) return;
 
     const ctx = getSTContext();
@@ -568,40 +574,56 @@ async function handlePostPullRefresh(pulledCount, pulledPaths) {
     if (touchedCurrentChat && typeof ctx?.reloadCurrentChat === 'function') {
         try {
             await ctx.reloadCurrentChat();
-            showToast(`已从云端拉取 ${pulledCount} 个更新并刷新当前聊天`);
+            if (!silent) {
+                showToast(`已从云端拉取 ${pulledCount} 个更新并刷新当前聊天`);
+            }
             return;
         } catch (err) {
             console.warn('[tt-cloud-sync] reloadCurrentChat failed:', err);
         }
     }
 
-    if (hasNonChat) {
-        showToast(`已拉取 ${pulledCount} 个文件，如有角色卡/设置变更可手动刷新界面`, true);
-    } else {
-        showToast(`已从云端静默同步 ${pulledCount} 个聊天文件`);
+    if (!silent) {
+        if (hasNonChat) {
+            showToast(`已拉取 ${pulledCount} 个文件，如有角色卡/设置变更可手动刷新界面`, true);
+        } else {
+            showToast(`已从云端静默同步 ${pulledCount} 个聊天文件`);
+        }
     }
 }
 
-async function runSync(action = 'both', triggerLabel = '手动') {
+function isTransientSyncError(rawMessage) {
+    const lower = String(rawMessage || '').toLowerCase();
+    return lower.includes('busy')
+        || lower.includes('timed out')
+        || lower.includes('error sending request')
+        || lower.includes('connection')
+        || lower.includes('network');
+}
+
+async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 0) {
+    const isManual = triggerLabel === '手动';
     if (!state.tauriAvailable) {
-        showToast('当前不在 TauriTavern 环境中');
+        if (isManual) showToast('当前不在 TauriTavern 环境中');
         return;
     }
     const server = getSelectedServer();
     if (!server) {
-        state.activeTab = 'server';
-        state.panelOpen = true;
-        renderAll();
+        if (isManual) {
+            state.activeTab = 'server';
+            state.panelOpen = true;
+            renderAll();
+        }
         return;
     }
     if (state.isSyncing) {
-        showToast('同步正在进行中，请稍候');
+        if (isManual) showToast('同步正在进行中，请稍候');
         return;
     }
 
     state.isSyncing = true;
     state.lastError = '';
-    state.lastSyncBanner = null;
+    if (isManual) state.lastSyncBanner = null;
     state.statusTone = 'syncing';
     state.statusText = action === 'pull' ? '拉取中' : action === 'push' ? '上传中' : '对齐中';
     renderAll();
@@ -660,8 +682,8 @@ async function runSync(action = 'both', triggerLabel = '手动') {
         await refreshServerAndCatalog();
 
         if (pulledFilesTotal > 0) {
-            await handlePostPullRefresh(pulledFilesTotal, pulledPaths);
-        } else if (triggerLabel === '手动') {
+            await handlePostPullRefresh(pulledFilesTotal, pulledPaths, !isManual);
+        } else if (isManual) {
             if (pushedFilesTotal > 0) {
                 showToast(`已上传 ${pushedFilesTotal} 个更新到云端`);
             } else {
@@ -669,16 +691,39 @@ async function runSync(action = 'both', triggerLabel = '手动') {
             }
         }
     } catch (err) {
-        const msg = translateSyncError(err?.message || err);
-        state.statusTone = 'error';
-        state.statusText = '同步失败';
+        const rawMsg = String(err?.message || err);
+        const msg = translateSyncError(rawMsg);
+
+        // Silent single retry for transient background errors (e.g. mobile network waking up or busy)
+        if (!isManual && retryAttempt < 1 && isTransientSyncError(rawMsg)) {
+            state.isSyncing = false;
+            state.activeDirection = null;
+            state.progress = null;
+            state.statusTone = 'pending';
+            state.statusText = '重连中';
+            renderAll();
+            setTimeout(() => {
+                if (!state.isGenerating && !state.isSyncing) {
+                    runSync(action, triggerLabel, retryAttempt + 1);
+                }
+            }, AUTO_RETRY_DELAY_MS);
+            return;
+        }
+
+        if (!isManual && isTransientSyncError(rawMsg)) {
+            state.statusTone = 'pending';
+            state.statusText = '待重连';
+        } else {
+            state.statusTone = 'error';
+            state.statusText = '同步失败';
+        }
         state.lastError = msg;
         state.lastSyncBanner = {
             ok: false,
             text: `同步失败 · ${msg}`,
             time: formatTime(Date.now()),
         };
-        if (triggerLabel === '手动') {
+        if (isManual) {
             showToast(`同步失败：${msg}`);
         }
     } finally {
@@ -767,7 +812,13 @@ function bindSillyTavernEvents() {
             const now = Date.now();
             if (now - state.lastFocusPullAt >= FOCUS_PULL_COOLDOWN_MS) {
                 state.lastFocusPullAt = now;
-                triggerAutoPull('切回前台');
+                if (state.focusPullTimer) clearTimeout(state.focusPullTimer);
+                state.focusPullTimer = setTimeout(() => {
+                    state.focusPullTimer = null;
+                    if (document.visibilityState === 'visible') {
+                        triggerAutoPull('切回前台');
+                    }
+                }, FOCUS_NETWORK_WAKE_DELAY_MS);
             }
         }
     });
@@ -834,6 +885,26 @@ let panelEl = null;
 let toastEl = null;
 let toastTimer = null;
 
+function mountPillToAnchor() {
+    if (!pillEl) return;
+    const anchor = document.getElementById('form_sheld') || document.getElementById('send_form');
+    if (anchor) {
+        const computedPos = window.getComputedStyle(anchor).position;
+        if (computedPos === 'static') {
+            anchor.style.position = 'relative';
+        }
+        if (pillEl.parentElement !== anchor) {
+            anchor.appendChild(pillEl);
+        }
+        pillEl.classList.add('is-anchored');
+    } else {
+        if (pillEl.parentElement !== document.body) {
+            document.body.appendChild(pillEl);
+        }
+        pillEl.classList.remove('is-anchored');
+    }
+}
+
 function ensureUIElements() {
     if (!pillEl) {
         pillEl = document.createElement('button');
@@ -845,8 +916,8 @@ function ensureUIElements() {
             refreshServerAndCatalog();
             renderAll();
         });
-        document.body.appendChild(pillEl);
     }
+    mountPillToAnchor();
 
     if (!backdropEl) {
         backdropEl = document.createElement('div');
@@ -1026,6 +1097,9 @@ function renderSyncTab(server) {
                 <span><strong>无感自动同步</strong>（打开/切回自动拉，聊完静置自动推）</span>
                 <input type="checkbox" id="ttcs-auto-master" ${state.config.autoSyncEnabled ? 'checked' : ''} />
             </label>
+            ${state.nativeAutoSyncEnabled && state.config.autoSyncEnabled ? `
+                <div class="ttcs-muted" style="color:#f7bc54;">检测到 TT 原生自动同步也处于开启状态，建议关闭原生定时同步，避免两端同时触发冲突。</div>
+            ` : ''}
             ${state.config.autoSyncEnabled ? `
                 <div class="ttcs-muted" style="display:flex;flex-direction:column;gap:7px;padding-top:6px;border-top:1px solid rgba(255,255,255,0.08);">
                     <label class="ttcs-toggle-row">
@@ -1182,7 +1256,7 @@ function renderServerTab(server) {
         <div class="ttcs-card">
             <div class="ttcs-section-title">界面偏好</div>
             <label class="ttcs-toggle-row">
-                <span>在右下角显示悬浮同步状态点</span>
+                <span>在输入栏右上方显示同步状态点</span>
                 <input type="checkbox" id="ttcs-show-pill" ${state.config.showFloatingPill ? 'checked' : ''} />
             </label>
         </div>
