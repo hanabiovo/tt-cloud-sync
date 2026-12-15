@@ -395,4 +395,23 @@ test('dirty paths beyond 50 survive restart',async()=>{
   const y=await client(x.db);
   assert.ok(y.state.dirtyChatPaths.has('default-user/chats/Alice/74.jsonl'));
 });
+test('out-of-scope SETTINGS_UPDATED must not leave a stuck pending badge',async()=>{
+  const x=await client();
+  x.events.SETTINGS_UPDATED();
+  assert.equal(x.hasUnpushedEdits(),false);
+  assert.notEqual(x.state.statusText,'待上传');
+  await x.runSync('both');
+  assert.equal(x.state.statusText,'已同步');
+});
+test('in-scope settings zero-transfer upload clears pending badge without affecting chat guard',async()=>{
+  const x=await client();
+  x.state.catalog.supported_dataset_ids.push('settings.core');
+  x.state.config.datasetIds=['chat.character.history','settings.core'];
+  x.events.SETTINGS_UPDATED();
+  assert.equal(x.hasUnpushedEdits(['settings.core']),true);
+  x.env.respond=async()=>ok(0);
+  await x.runSync('both');
+  assert.equal(x.hasUnpushedEdits(['settings.core']),false);
+  assert.equal(x.state.statusText,'已同步');
+});
 

@@ -810,6 +810,12 @@ async function refreshServerAndCatalog() {
                     saveConfig();
                 }
             }
+            const activeIds = getEffectiveDatasetIds();
+            if (!activeIds.includes('settings.core') && state.dirtyDatasets['settings.core']) {
+                delete state.dirtyDatasets['settings.core'];
+                state.localDirtyLabels.delete('设置');
+                saveDirtyState();
+            }
             if (!state.isSyncing) {
                 if (!getSelectedServer()) {
                     state.statusTone = 'pending';
@@ -817,7 +823,7 @@ async function refreshServerAndCatalog() {
                 } else if (state.offlineDirtyGuard) {
                     state.statusTone = 'pending';
                     state.statusText = '待确认';
-                } else if (hasUnpushedEdits()) {
+                } else if (hasUnpushedEdits(activeIds)) {
                     state.statusTone = 'pending';
                     state.statusText = '待上传';
                 } else {
@@ -1359,7 +1365,10 @@ function confirmUpload(snapshot, ids, result, verified) {
         if (CHAT_DATASETS.includes(id) && isHistoryApiConfigured()) {
             return dirty.length > 0 && dirty.every(p => verified.has(p));
         }
-        if (!result.filesTotal) return false;
+        if (!result.filesTotal) {
+            // TT fires SETTINGS_UPDATED for UI/runtime tweaks that may not change synced files on disk.
+            return Boolean(result.ok) && id.startsWith('settings.');
+        }
         if (dirty.length) return dirty.every(p => result.files.includes(p));
         return ids.length === 1 || result.files.some(p => inferDatasetIdFromPath(p) === id);
     });
@@ -1870,8 +1879,8 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
         syncSucceeded = active.length > 0;
         const pendingEdits = hasUnpushedEdits(active);
         const partial = blocked.size > 0 || pendingEdits;
-        state.statusTone = partial || hasUnpushedEdits() ? 'pending' : 'idle';
-        state.statusText = blocked.size ? '同步受阻' : hasUnpushedEdits() ? '待上传' : '已同步';
+        state.statusTone = partial ? 'pending' : 'idle';
+        state.statusText = blocked.size ? '同步受阻' : pendingEdits ? '待上传' : '已同步';
         const nowMs = Date.now();
         if (action === 'pull') {
             state.lastSyncBanner = {
@@ -2012,6 +2021,9 @@ function clearAutoTimers() {
 function scheduleAutoPush(customLabel = '', datasetId = '') {
     const ctx = getSTContext();
     const inferredDs = datasetId || (ctx?.groupId ? 'chat.group.history' : 'chat.character.history');
+    const activeIds = getEffectiveDatasetIds();
+    if (!activeIds.includes(inferredDs)) return; // Do not mark unchecked datasets dirty
+
     if (!state.dirtyDatasets[inferredDs]) {
         state.dirtyDatasets[inferredDs] = { seq: 0, uploadedSeq: 0 };
     }
@@ -2035,9 +2047,6 @@ function scheduleAutoPush(customLabel = '', datasetId = '') {
 
     if (!state.config.autoSyncEnabled || !state.config.autoPushAfterChat) return;
     if (!server) return;
-
-    const activeIds = getEffectiveDatasetIds();
-    if (!activeIds.includes(inferredDs)) return; // Don't auto-push unchecked datasets
 
     state.scheduledPushServerId = server.server_device_id;
     state.scheduledPushDatasetIds = [...activeIds];
@@ -2161,7 +2170,7 @@ function bindSillyTavernEvents() {
 
     window.addEventListener('online', () => {
         if (!state.config.autoSyncEnabled || state.isSyncing) return;
-        if (hasUnpushedEdits()) {
+        if (hasUnpushedEdits(getEffectiveDatasetIds())) {
             // Pause silent pull so offline edits are never unexpectedly overwritten
             state.offlineDirtyGuard = true;
             saveDirtyState();
@@ -2405,7 +2414,7 @@ function renderSyncTab(server) {
     const totalCount = getSupportedDatasetIds().length;
     const hasExtensionDatasets = activeIds.some((id) => id.startsWith('extensions.'));
     const isFirstTimeSync = !server.last_sync_ms;
-    const pendingDirty = getPendingDirtyCount();
+    const pendingDirty = getPendingDirtyCount(activeIds);
     const dirtyLabels = Array.from(state.localDirtyLabels);
     const dirtyHint = pendingDirty > 0
         ? `本机自上次同步后有 ${pendingDirty} 次本地变动${dirtyLabels.length ? `（${dirtyLabels.slice(0, 3).join('、')}）` : ''}`
