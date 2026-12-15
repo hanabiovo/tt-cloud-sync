@@ -1523,8 +1523,8 @@ function renderSyncTab(server) {
                     <span class="ttcs-special-btn-sub">同步删除整份会话或角色卡</span>
                 </button>
                 <button type="button" class="ttcs-special-btn ${state.activeSpecialPanel === 'rollback' ? 'is-active' : ''}" id="ttcs-btn-rollback-toggle">
-                    <span class="ttcs-special-btn-title">备份与回退</span>
-                    <span class="ttcs-special-btn-sub">找回误删的世界书或历史版本</span>
+                    <span class="ttcs-special-btn-title">通过备份回退</span>
+                    <span class="ttcs-special-btn-sub">找回误删的文件或历史版本</span>
                 </button>
             </div>
 
@@ -1832,7 +1832,7 @@ function renderServerTab(server) {
 
         <div class="ttcs-card">
             <div class="ttcs-section-title">云端历史回退接口（可选）</div>
-            <div class="ttcs-muted">配置后可在「同步 → 特殊操作 → 备份与回退」中直接浏览云端版本并一键回退单个文件。</div>
+            <div class="ttcs-muted">配置后可在「同步 → 特殊操作 → 通过备份回退」中直接浏览云端版本并一键回退单个文件。</div>
             <input type="text" class="ttcs-input" id="ttcs-hist-url" value="${escapeHtml(state.config.historyApiUrl)}" placeholder="接口地址，如 https://trip.hanabi-ovo.top/_tt-sync-history" />
             <input type="password" class="ttcs-input" id="ttcs-hist-token" value="${escapeHtml(state.config.historyApiToken)}" placeholder="访问令牌 (Bearer Token)" />
             <div class="ttcs-actions">

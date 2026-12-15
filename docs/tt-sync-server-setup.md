@@ -129,13 +129,20 @@ chmod 700 ~/tt-sync ~/tt-sync/state ~/tt-sync/data
 
 ## 六、生成配对链接并绑定设备
 
-每次需要绑定一台新设备（电脑、手机等），在服务器上生成一条**一次性配对链接**（默认只开读写，不开启镜像删除）：
+每次需要绑定一台新设备（电脑、手机等），在服务器上生成一条**一次性配对链接**（默认仅读写；如果你希望在插件里使用「特殊操作 → 清理已删文件」，可加上 `--mirror` 参数）：
 
 ```bash
+# 标准读写（不开启镜像删除）
 ~/.local/bin/tt-sync \
   --state-dir ~/tt-sync/state \
   --config-file ~/tt-sync/state/config.toml \
   pair open --rw --expires 30m
+
+# 如需支持插件内的「清理已删文件」功能，加上 --mirror
+~/.local/bin/tt-sync \
+  --state-dir ~/tt-sync/state \
+  --config-file ~/tt-sync/state/config.toml \
+  pair open --rw --mirror --expires 30m
 ```
 
 把输出中以 `tauritavern://tt-sync/pair?...` 开头的链接复制出来：
@@ -180,3 +187,106 @@ tar -czf ~/tt-sync-backups/backup-$(date +%Y%m%d).tar.gz -C ~/tt-sync data
 ```
 
 > **安全说明**：TT-Sync 加密的是传输链路，同步到服务器上的文件（包括你勾选了 `secrets.api_keys` 后的 `default-user/secrets.json`）在服务器硬盘上是原文件存放的。只要 VPS 为你个人独享且不与他人共用同一实例，风险即可控。
+
+---
+
+## 九、（可选）外置自动版本库与面板一键回退
+
+如果希望在误删世界书条目、改坏预设或清理错会话并已上传后，仍能从云端找回历史版本，可以在 VPS 上挂载一个**外置 Git 历史库**（与 `~/tt-sync/data` 完全分离，不会在同步目录里产生 `.git` 文件）。
+
+### 1. 安装 `inotify-tools` 并初始化外置历史库
+
+```bash
+sudo apt-get update && sudo apt-get install -y inotify-tools git
+
+git init --separate-git-dir=~/tt-sync-history.git /tmp/tt-init-tmp
+rm -rf /tmp/tt-init-tmp
+chmod 700 ~/tt-sync-history.git
+git --git-dir=~/tt-sync-history.git config user.name "TT-Sync History"
+git --git-dir=~/tt-sync-history.git config user.email "tt-sync@local"
+git --git-dir=~/tt-sync-history.git config core.quotepath false
+```
+
+写入忽略规则（排除密钥、图片、缓存、扩展，仅追踪聊天、世界书、预设和设置等纯文本文件）：
+
+```bash
+cat > ~/tt-sync-history.git/info/exclude << 'EOF'
+default-user/secrets.json
+default-user/thumbnails/
+default-user/backgrounds/
+default-user/assets/
+default-user/User Avatars/
+default-user/user/images/
+default-user/backups/
+default-user/vectors/
+default-user/extensions/
+extensions/
+_tauritavern/agent-workspaces/
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.gif
+*.mp4
+*.webm
+*.mp3
+*.wav
+*.ogg
+*.zip
+*.tar
+*.tar.gz
+*.tdb
+EOF
+
+git --git-dir=~/tt-sync-history.git --work-tree=~/tt-sync/data add -A
+git --git-dir=~/tt-sync-history.git --work-tree=~/tt-sync/data commit -m "initial snapshot"
+```
+
+### 2. 配置自动监听脚本与常驻服务
+
+创建 `~/tt-sync/history-watcher.sh`（收到上传变动后静置 5 秒自动提交一次增量版本）：
+
+```bash
+cat > ~/tt-sync/history-watcher.sh << 'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+GIT_DIR="$HOME/tt-sync-history.git"
+WORK_TREE="$HOME/tt-sync/data"
+
+commit_changes() {
+    git --git-dir="$GIT_DIR" --work-tree="$WORK_TREE" add -A
+    if ! git --git-dir="$GIT_DIR" --work-tree="$WORK_TREE" diff --cached --quiet; then
+        local ts
+        ts=$(date '+%Y-%m-%d %H:%M:%S')
+        git --git-dir="$GIT_DIR" --work-tree="$WORK_TREE" commit -m "sync: $ts" --quiet
+    fi
+}
+
+while true; do
+    inotifywait -qq -r \
+        -e close_write,moved_to,delete,create \
+        --exclude '/(thumbnails|backgrounds|assets|User Avatars|backups|vectors|extensions|agent-workspaces)/' \
+        "$WORK_TREE/default-user" || true
+    sleep 5
+    commit_changes || true
+done
+EOF
+chmod +x ~/tt-sync/history-watcher.sh
+```
+
+注册为 `systemd` 服务 `tt-sync-history.service` 并启动后，每次上传都会自动留痕。日常可直接通过命令行查历史和还原单个文件：
+
+```bash
+# 查看最近 10 次上传历史与变动文件
+git --git-dir=~/tt-sync-history.git log -n 10 --stat --oneline
+
+# 还原指定历史版本的单个文件并刷新时间（随后在 TT 点「仅拉取」即可同步回本机）
+git --git-dir=~/tt-sync-history.git --work-tree=~/tt-sync/data checkout <提交号> -- "<文件路径>"
+touch ~/tt-sync/data/"<文件路径>"
+```
+
+### 3. （进阶）接入插件内的可视化一键回退
+
+如果希望直接在 `tt-cloud-sync` 面板的 **「同步 → 特殊操作 → 通过备份回退」** 中浏览版本列表并点击回退，可以在本机 `127.0.0.1:8025` 挂一个极简的 HTTP 伴生接口，提供 `GET /history` 与 `POST /restore`（校验随机 `Authorization: Bearer <Token>` 并限制路径在 `default-user/` 白名单内、禁止读取 `secrets.json`），再通过 Nginx HTTPS 反代暴露给插件，在插件的「服务器」页填入接口地址和 Token 即可使用。
+
