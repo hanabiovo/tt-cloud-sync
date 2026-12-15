@@ -20,6 +20,7 @@ const PHASE_LABELS = {
 const DATASET_GROUPS = [
     {
         id: 'core',
+        shortTitle: '核心',
         title: '核心',
         items: [
             { id: 'settings.core', label: '核心设置' },
@@ -37,6 +38,7 @@ const DATASET_GROUPS = [
     },
     {
         id: 'presets',
+        shortTitle: '预设',
         title: '预设与提示词',
         items: [
             { id: 'preset.openai', label: 'OpenAI 预设' },
@@ -51,6 +53,7 @@ const DATASET_GROUPS = [
     },
     {
         id: 'media',
+        shortTitle: '媒体',
         title: '外观、媒体与文件',
         items: [
             { id: 'ui.themes', label: '界面主题' },
@@ -65,6 +68,7 @@ const DATASET_GROUPS = [
     },
     {
         id: 'extensions',
+        shortTitle: '扩展',
         title: '扩展与本地数据',
         items: [
             { id: 'extensions.local', label: '本地扩展' },
@@ -78,6 +82,7 @@ const DATASET_GROUPS = [
     },
     {
         id: 'agent',
+        shortTitle: 'Agent',
         title: 'Agent 工作区',
         items: [
             { id: 'agent.profiles', label: 'Agent 配置档' },
@@ -97,9 +102,10 @@ const DATASET_GROUPS = [
     },
     {
         id: 'sensitive',
+        shortTitle: '敏感',
         title: '敏感配置',
         items: [
-            { id: 'secrets.api_keys', label: 'API 密钥（按需勾选）' },
+            { id: 'secrets.api_keys', label: 'API 密钥' },
         ],
     },
 ];
@@ -120,7 +126,7 @@ const DEFAULT_CONFIG = {
     autoPullOnFocus: true,
     autoPushAfterChat: true,
     autoPushDebounceSec: 15,
-    datasetIds: [],
+    datasetIds: null,
     datasetPolicyVersion: 1,
     showFloatingPill: true,
 };
@@ -149,6 +155,8 @@ const state = {
     lastError: '',
     lastSyncBanner: null,
     scopeSearch: '',
+    scopeCategoryTab: 'all', // 'all' or group.id
+    collapsedGroups: new Set(),
     nativeAutoSyncEnabled: false,
     focusPullTimer: null,
     nativePopupObserver: null,
@@ -301,6 +309,26 @@ function formatTime(ts) {
     return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
+function formatRelativeTime(ts) {
+    if (!ts) return '从未';
+    const d = new Date(ts);
+    if (Number.isNaN(d.getTime())) return '未知';
+    const diffSec = Math.floor((Date.now() - d.getTime()) / 1000);
+    if (diffSec < 10) return '刚刚';
+    if (diffSec < 60) return `${diffSec} 秒前`;
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return `${diffMin} 分钟前`;
+    const diffHour = Math.floor(diffMin / 60);
+    if (diffHour < 24) return `${diffHour} 小时前`;
+    const diffDay = Math.floor(diffHour / 24);
+    if (diffDay === 1) {
+        const pad = (v) => String(v).padStart(2, '0');
+        return `昨天 ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
+    if (diffDay < 7) return `${diffDay} 天前`;
+    return formatTime(ts);
+}
+
 function translateSyncError(rawMessage) {
     const msg = String(rawMessage || '未知错误');
     const lower = msg.toLowerCase();
@@ -340,7 +368,7 @@ function getGroupedDatasets() {
             return true;
         });
         if (items.length > 0) {
-            groups.push({ id: group.id, title: group.title, items });
+            groups.push({ id: group.id, shortTitle: group.shortTitle || group.title, title: group.title, items });
         }
     }
 
@@ -348,7 +376,7 @@ function getGroupedDatasets() {
         .filter((id) => !seen.has(id))
         .map((id) => ({ id, label: id }));
     if (extra.length > 0) {
-        groups.push({ id: 'other', title: '其他数据集', items: extra });
+        groups.push({ id: 'other', shortTitle: '其他', title: '其他数据集', items: extra });
     }
 
     return groups;
@@ -356,9 +384,8 @@ function getGroupedDatasets() {
 
 function getEffectiveDatasetIds() {
     const supportedSet = new Set(getSupportedDatasetIds());
-    if (Array.isArray(state.config.datasetIds) && state.config.datasetIds.length > 0) {
-        const filtered = state.config.datasetIds.filter((id) => supportedSet.has(id));
-        if (filtered.length > 0) return filtered;
+    if (Array.isArray(state.config.datasetIds)) {
+        return state.config.datasetIds.filter((id) => supportedSet.has(id));
     }
     const chatIds = ['chat.character.history', 'chat.group.metadata', 'chat.group.history'].filter((id) => supportedSet.has(id));
     if (chatIds.length > 0) return chatIds;
@@ -447,7 +474,7 @@ async function refreshServerAndCatalog() {
         if (catalog) {
             state.catalog = catalog;
             state.config.datasetPolicyVersion = catalog.policy_version || 1;
-            if (!state.config.datasetIds || state.config.datasetIds.length === 0) {
+            if (!Array.isArray(state.config.datasetIds)) {
                 const supported = catalog.supported_dataset_ids || [];
                 const chatOnly = supported.filter((id) => id.startsWith('chat.'));
                 state.config.datasetIds = chatOnly.length > 0 ? chatOnly : (catalog.default_dataset_ids || ['chat.character.history']);
@@ -689,12 +716,21 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
         if (isManual) showToast('同步正在进行中，请稍候');
         return;
     }
+    if (getEffectiveDatasetIds().length === 0) {
+        if (isManual) {
+            showToast('请先在「范围」中至少勾选一项要同步的数据');
+            state.activeTab = 'scope';
+            state.panelOpen = true;
+            renderAll();
+        }
+        return;
+    }
 
     state.isSyncing = true;
     state.lastError = '';
     if (isManual) state.lastSyncBanner = null;
     state.statusTone = 'syncing';
-    state.statusText = action === 'pull' ? '拉取中' : action === 'push' ? '上传中' : '对齐中';
+    state.statusText = action === 'pull' ? '拉取中' : action === 'push' ? '上传中' : '同步中';
     startSuppressingNativeProgressPopup();
     renderAll();
 
@@ -726,27 +762,27 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
 
         state.statusTone = 'idle';
         state.statusText = '已同步';
-        const nowTime = formatTime(Date.now());
+        const nowMs = Date.now();
         if (action === 'pull') {
             state.lastSyncBanner = {
                 ok: true,
                 text: pulledFilesTotal > 0 ? `拉取完成 · 已更新 ${pulledFilesTotal} 个文件` : '拉取完成 · 本地已是最新',
-                time: nowTime,
+                timeMs: nowMs,
             };
         } else if (action === 'push') {
             state.lastSyncBanner = {
                 ok: true,
                 text: pushedFilesTotal > 0 ? `上传完成 · 已同步 ${pushedFilesTotal} 个文件到云端` : '上传完成 · 云端已是最新',
-                time: nowTime,
+                timeMs: nowMs,
             };
         } else {
             const totalMoved = pulledFilesTotal + pushedFilesTotal;
             state.lastSyncBanner = {
                 ok: true,
                 text: totalMoved > 0
-                    ? `双向对齐完成 · 拉取 ${pulledFilesTotal} / 上传 ${pushedFilesTotal} 个文件`
-                    : '双向对齐完成 · 两端已是最新状态',
-                time: nowTime,
+                    ? `同步完成 · 拉取 ${pulledFilesTotal} / 上传 ${pushedFilesTotal} 个文件`
+                    : '同步完成 · 两端已是最新状态',
+                timeMs: nowMs,
             };
         }
         await refreshServerAndCatalog();
@@ -791,7 +827,7 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
         state.lastSyncBanner = {
             ok: false,
             text: `同步失败 · ${msg}`,
-            time: formatTime(Date.now()),
+            timeMs: Date.now(),
         };
         if (isManual) {
             showToast(`同步失败：${msg}`);
@@ -1034,7 +1070,7 @@ function mountExtensionDrawerEntry() {
                 <div class="ttcs-muted">基于 TT-Sync 的单一数据源云端同步助手。</div>
                 <div class="ttcs-actions">
                     <button type="button" class="ttcs-btn ttcs-btn-primary" id="ttcs-drawer-open">打开同步面板</button>
-                    <button type="button" class="ttcs-btn" id="ttcs-drawer-sync">立即双向对齐</button>
+                    <button type="button" class="ttcs-btn" id="ttcs-drawer-sync">立即同步</button>
                 </div>
             </div>
         </div>
@@ -1143,7 +1179,7 @@ function renderSyncTab(server) {
                 <span class="ttcs-muted">${escapeHtml(server.base_url)}</span>
             </div>
             <div class="ttcs-row ttcs-muted">
-                <span>上次同步：${escapeHtml(formatTime(server.last_sync_ms))}</span>
+                <span title="${escapeHtml(formatTime(server.last_sync_ms))}">上次同步：${escapeHtml(formatRelativeTime(server.last_sync_ms))}</span>
                 <span>范围：${activeCount} / ${totalCount} 项</span>
             </div>
             <div class="ttcs-row ttcs-muted">
@@ -1154,7 +1190,7 @@ function renderSyncTab(server) {
 
         <div class="ttcs-actions">
             <button type="button" class="ttcs-btn ttcs-btn-primary" id="ttcs-btn-both" ${state.isSyncing ? 'disabled' : ''}>
-                ${state.isSyncing ? '同步进行中...' : '立即双向对齐'}
+                ${state.isSyncing ? '同步进行中...' : '立即同步'}
             </button>
             <button type="button" class="ttcs-btn" id="ttcs-btn-pull" ${state.isSyncing ? 'disabled' : ''}>仅拉取</button>
             <button type="button" class="ttcs-btn" id="ttcs-btn-push" ${state.isSyncing ? 'disabled' : ''}>仅上传</button>
@@ -1165,7 +1201,7 @@ function renderSyncTab(server) {
         ${state.lastSyncBanner ? `
             <div class="ttcs-result-banner ${state.lastSyncBanner.ok ? '' : 'is-err'}">
                 <span>${state.lastSyncBanner.ok ? '✅' : '❌'} ${escapeHtml(state.lastSyncBanner.text)}</span>
-                <span style="opacity:0.75;font-size:11px;flex-shrink:0;">${escapeHtml(state.lastSyncBanner.time)}</span>
+                <span style="opacity:0.75;font-size:11px;flex-shrink:0;" title="${escapeHtml(formatTime(state.lastSyncBanner.timeMs))}">${escapeHtml(formatRelativeTime(state.lastSyncBanner.timeMs))}</span>
             </div>
         ` : ''}
 
@@ -1200,7 +1236,7 @@ function renderSyncTab(server) {
                     </label>
                 </div>
             ` : `
-                <div class="ttcs-muted">当前为纯手动模式，建议先手动点击「立即双向对齐」跑通后再开启无感同步。</div>
+                <div class="ttcs-muted">当前为纯手动模式，建议先手动点击「立即同步」跑通后再开启无感同步。</div>
             `}
         </div>
     `;
@@ -1213,8 +1249,12 @@ function renderScopeTab() {
     const activePreset = detectActivePreset(activeIds);
     const keyword = String(state.scopeSearch || '').trim().toLowerCase();
 
-    const filteredGroups = keyword
+    const scopedGroups = (state.scopeCategoryTab === 'all' || keyword)
         ? groups
+        : groups.filter((g) => g.id === state.scopeCategoryTab);
+
+    const filteredGroups = keyword
+        ? scopedGroups
             .map((g) => ({
                 ...g,
                 items: g.items.filter((item) =>
@@ -1224,42 +1264,67 @@ function renderScopeTab() {
                 ),
             }))
             .filter((g) => g.items.length > 0)
-        : groups;
+        : scopedGroups;
 
     return `
-        <div class="ttcs-preset-bar">
-            <button type="button" class="ttcs-preset-pill ${activePreset === 'recommended' ? 'is-active' : ''}" data-preset="recommended">★ 推荐</button>
-            <button type="button" class="ttcs-preset-pill ${activePreset === 'chat' ? 'is-active' : ''}" data-preset="chat">聊天</button>
-            <button type="button" class="ttcs-preset-pill ${activePreset === 'agent' ? 'is-active' : ''}" data-preset="agent">Agent</button>
-            <button type="button" class="ttcs-preset-pill ${activePreset === 'all' ? 'is-active' : ''}" data-preset="all">全部</button>
+        <div class="ttcs-scope-toolbar">
+            <div class="ttcs-preset-bar">
+                <button type="button" class="ttcs-preset-pill ${activePreset === 'recommended' ? 'is-active' : ''}" data-preset="recommended">★ 推荐</button>
+                <button type="button" class="ttcs-preset-pill ${activePreset === 'chat' ? 'is-active' : ''}" data-preset="chat">聊天</button>
+                <button type="button" class="ttcs-preset-pill ${activePreset === 'agent' ? 'is-active' : ''}" data-preset="agent">Agent</button>
+                <button type="button" class="ttcs-preset-pill ${activePreset === 'all' ? 'is-active' : ''}" data-preset="all">全部</button>
+                <button type="button" class="ttcs-preset-pill is-danger" id="ttcs-scope-clear">清空</button>
+            </div>
+            <input type="text" class="ttcs-search-mini" id="ttcs-scope-search" value="${escapeHtml(state.scopeSearch)}" placeholder="搜索..." />
         </div>
-        <input type="text" class="ttcs-input" id="ttcs-scope-search" value="${escapeHtml(state.scopeSearch)}" placeholder="搜索数据集（如：密钥 / 聊天 / 预设 / agent）" />
-        <div class="ttcs-ds-summary">${activeIds.size} / ${totalCount} 个数据集已选（勾选自动保存）</div>
+
+        <div class="ttcs-cat-tabs">
+            <button type="button" class="ttcs-cat-tab ${state.scopeCategoryTab === 'all' ? 'is-active' : ''}" data-cat-tab="all">
+                <span>全部</span>
+                <span class="ttcs-cat-count">${activeIds.size}/${totalCount}</span>
+            </button>
+            ${groups.map((g) => {
+                const sel = g.items.filter((i) => activeIds.has(i.id)).length;
+                return `
+                    <button type="button" class="ttcs-cat-tab ${sel > 0 ? 'has-selected' : ''} ${state.scopeCategoryTab === g.id ? 'is-active' : ''}" data-cat-tab="${escapeHtml(g.id)}">
+                        <span>${escapeHtml(g.shortTitle)}</span>
+                        <span class="ttcs-cat-count">${sel}/${g.items.length}</span>
+                    </button>
+                `;
+            }).join('')}
+        </div>
 
         ${filteredGroups.length === 0 ? `
             <div class="ttcs-card"><div class="ttcs-muted">没有匹配“${escapeHtml(state.scopeSearch)}”的数据集。</div></div>
         ` : filteredGroups.map((group) => {
             const selectedInGroup = group.items.filter((i) => activeIds.has(i.id)).length;
             const allChecked = selectedInGroup === group.items.length;
+            const isCollapsed = !keyword && state.collapsedGroups.has(group.id);
             return `
                 <div class="ttcs-ds-group">
-                    <div class="ttcs-ds-group-header">
-                        <span>${escapeHtml(group.title)}</span>
-                        <label class="ttcs-ds-group-right">
+                    <div class="ttcs-ds-group-header ${selectedInGroup > 0 ? 'has-selected' : ''}" data-group-collapse="${escapeHtml(group.id)}">
+                        <span class="ttcs-ds-group-left">
+                            <span class="ttcs-ds-chevron">${isCollapsed ? '▸' : '▾'}</span>
+                            <span>${escapeHtml(group.title)}</span>
+                        </span>
+                        <label class="ttcs-ds-group-right" data-stop-collapse="1">
                             <span>${selectedInGroup} / ${group.items.length}</span>
                             <input type="checkbox" class="ttcs-ds-checkbox" data-group-toggle="${escapeHtml(group.id)}" ${allChecked ? 'checked' : ''} />
                         </label>
                     </div>
-                    <div class="ttcs-ds-list">
-                        ${group.items.map((item) => `
-                            <label class="ttcs-ds-row">
-                                <input type="checkbox" class="ttcs-ds-checkbox" data-dataset-id="${escapeHtml(item.id)}" ${activeIds.has(item.id) ? 'checked' : ''} />
-                                <span class="ttcs-ds-text">
-                                    <span class="ttcs-ds-name">${escapeHtml(item.label)}</span>
-                                    <span class="ttcs-ds-id">${escapeHtml(item.id)}</span>
-                                </span>
-                            </label>
-                        `).join('')}
+                    <div class="ttcs-ds-list ${isCollapsed ? 'ttcs-hidden' : ''}">
+                        ${group.items.map((item) => {
+                            const checked = activeIds.has(item.id);
+                            return `
+                                <label class="ttcs-ds-row ${checked ? 'is-selected' : ''}">
+                                    <input type="checkbox" class="ttcs-ds-checkbox" data-dataset-id="${escapeHtml(item.id)}" ${checked ? 'checked' : ''} />
+                                    <span class="ttcs-ds-text">
+                                        <span class="ttcs-ds-name">${escapeHtml(item.label)}</span>
+                                        <span class="ttcs-ds-id">${escapeHtml(item.id)}</span>
+                                    </span>
+                                </label>
+                            `;
+                        }).join('')}
                     </div>
                 </div>
             `;
@@ -1275,7 +1340,7 @@ function renderLogsTab() {
         </div>
         ${state.logs.length === 0 ? `
             <div class="ttcs-card">
-                <div class="ttcs-muted">暂无同步变动记录。点击「立即双向对齐」后，如果有文件拉取或上传，这里会列出具体文件名。</div>
+                <div class="ttcs-muted">暂无同步变动记录。点击「立即同步」后，如果有文件拉取或上传，这里会列出具体文件名。</div>
             </div>
         ` : `
             <div class="ttcs-log-list">
@@ -1283,7 +1348,7 @@ function renderLogsTab() {
                     <div class="ttcs-log-item">
                         <div class="ttcs-log-head" data-log-toggle="${idx}">
                             <span>${log.ok ? '✅' : '❌'} ${escapeHtml(log.direction)} · ${escapeHtml(log.trigger)} · ${log.ok ? `${log.filesTotal} 文件 (${formatBytes(log.bytesTotal)})` : escapeHtml(log.error || '失败')}</span>
-                            <span class="ttcs-muted">${escapeHtml(formatTime(log.time))}</span>
+                            <span class="ttcs-muted" title="${escapeHtml(formatTime(log.time))}">${escapeHtml(formatRelativeTime(log.time))}</span>
                         </div>
                         ${log.safetyNote ? `<div class="ttcs-muted" style="margin-top:4px;color:#5ee384;">${escapeHtml(log.safetyNote)}</div>` : ''}
                         ${log.files && log.files.length > 0 ? `
@@ -1319,7 +1384,7 @@ function renderServerTab(server) {
                 `}
                 <div class="ttcs-row ttcs-muted">
                     <span>权限：${server.permissions?.read ? '可读' : ''}${server.permissions?.write ? ' / 可写' : ''}${server.permissions?.mirror_delete ? ' / 镜像删' : ' / 禁删'}</span>
-                    <span>上次同步：${escapeHtml(formatTime(server.last_sync_ms))}</span>
+                    <span title="${escapeHtml(formatTime(server.last_sync_ms))}">上次同步：${escapeHtml(formatRelativeTime(server.last_sync_ms))}</span>
                 </div>
             </div>
         ` : ''}
@@ -1329,7 +1394,7 @@ function renderServerTab(server) {
             <div class="ttcs-muted">
                 <div><span class="ttcs-step-num">1</span>在服务端运行 <code>tt-sync pair open --rw</code> 获取一次性配对链接。</div>
                 <div style="margin-top:4px;"><span class="ttcs-step-num">2</span>将链接粘贴到下方输入框并点击绑定。</div>
-                <div style="margin-top:4px;"><span class="ttcs-step-num">3</span>回到「同步」页点击「立即双向对齐」确认连通，再按需开启无感同步。</div>
+                <div style="margin-top:4px;"><span class="ttcs-step-num">3</span>回到「同步」页点击「立即同步」确认连通，再按需开启无感同步。</div>
             </div>
             <input type="text" class="ttcs-input" id="ttcs-pair-input" placeholder="粘贴 tauritavern://tt-sync/pair?v=2&..." />
             <div class="ttcs-actions">
@@ -1488,6 +1553,33 @@ function bindPanelInteractions() {
         });
     });
 
+    // Clear all datasets
+    panelEl.querySelector('#ttcs-scope-clear')?.addEventListener('click', () => {
+        state.config.datasetIds = [];
+        saveConfig();
+        renderAll();
+    });
+
+    // Category sub-tabs inside Scope
+    panelEl.querySelectorAll('[data-cat-tab]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            state.scopeCategoryTab = btn.getAttribute('data-cat-tab') || 'all';
+            renderAll({ resetScroll: true });
+        });
+    });
+
+    // Group collapse toggle
+    panelEl.querySelectorAll('[data-group-collapse]').forEach((header) => {
+        header.addEventListener('click', (e) => {
+            if (e.target.closest('[data-stop-collapse]')) return;
+            const gid = header.getAttribute('data-group-collapse');
+            if (!gid) return;
+            if (state.collapsedGroups.has(gid)) state.collapsedGroups.delete(gid);
+            else state.collapsedGroups.add(gid);
+            renderAll();
+        });
+    });
+
     // Group select-all checkboxes
     panelEl.querySelectorAll('[data-group-toggle]').forEach((cb) => {
         cb.addEventListener('change', () => {
@@ -1503,11 +1595,6 @@ function bindPanelInteractions() {
                 group.items.forEach((item) => current.delete(item.id));
             }
 
-            if (current.size === 0) {
-                cb.checked = true;
-                showToast('至少需要保留一个同步数据集');
-                return;
-            }
             state.config.datasetIds = Array.from(current);
             saveConfig();
             renderAll();
@@ -1523,11 +1610,6 @@ function bindPanelInteractions() {
             if (cb.checked) current.add(id);
             else current.delete(id);
 
-            if (current.size === 0) {
-                cb.checked = true;
-                showToast('至少需要保留一个同步数据集');
-                return;
-            }
             state.config.datasetIds = Array.from(current);
             saveConfig();
             renderAll();
