@@ -514,14 +514,12 @@ function suppressMatchingNativePopups() {
         if (isNativeSyncProgressElement(el)) {
             const root = findModalRoot(el);
             root.classList.add('ttcs-suppressed-popup');
-            if (typeof root.close === 'function' && root.open) {
-                try { root.close(); } catch { /* ignore */ }
-            }
         }
     });
 }
 
 function startSuppressingNativeProgressPopup() {
+    document.body.classList.add('ttcs-syncing-active');
     suppressMatchingNativePopups();
     if (state.nativePopupObserver) return;
     state.nativePopupObserver = new MutationObserver(() => {
@@ -537,19 +535,13 @@ function startSuppressingNativeProgressPopup() {
 function stopSuppressingNativeProgressPopup() {
     setTimeout(() => {
         if (state.isSyncing) return;
+        suppressMatchingNativePopups();
         if (state.nativePopupObserver) {
             state.nativePopupObserver.disconnect();
             state.nativePopupObserver = null;
         }
-        document.querySelectorAll('.ttcs-suppressed-popup').forEach((el) => {
-            try {
-                if (typeof el.close === 'function' && el.open) el.close();
-            } catch {
-                // ignore
-            }
-            el.classList.remove('ttcs-suppressed-popup');
-        });
-    }, 450);
+        document.body.classList.remove('ttcs-syncing-active');
+    }, 650);
 }
 
 // -------------------- Core Sync Engine --------------------

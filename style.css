@@ -588,6 +588,10 @@
 }
 
 /* Suppress TT native "TT-Sync progress" modal while tt-cloud-sync is driving sync */
+body.ttcs-syncing-active dialog.popup,
+body.ttcs-syncing-active dialog.popup::backdrop,
+body.ttcs-syncing-active .popup_outer,
+body.ttcs-syncing-active #shadow_popup,
 .ttcs-suppressed-popup,
 .ttcs-suppressed-popup::backdrop {
     display: none !important;
