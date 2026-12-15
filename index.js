@@ -1,4 +1,4 @@
-// TT Cloud Sync (tt-cloud-sync) v0.9.1
+// TT Cloud Sync (tt-cloud-sync) v0.9.2
 // Single-source-of-truth cloud sync frontend extension for TauriTavern (powered by TT-Sync).
 
 const STORAGE_CONFIG_KEY = 'tt_cloud_sync_config_v1';
@@ -165,15 +165,14 @@ const state = {
     isSyncing: false,
     isGenerating: false,
     isApplyingRemoteDelete: false,
-    isFlushingDeletes: false,
-    pendingDeleteFlushAgain: false,
+    deleteJobs: new Map(),
     pendingAutoPush: false,
     pendingAutoPull: false,
     dirtyDatasets: initialDirty.dirtyDatasets, // { [datasetId]: { seq, uploadedSeq } }
     dirtyChatPaths: new Set(initialDirty.dirtyChatPaths), // exact relative chat paths with unpushed local edits
     localDirtyLabels: new Set(initialDirty.localDirtyLabels),
     offlineDirtyGuard: initialDirty.offlineDirtyGuard,
-    serverBuckets: initialServerBuckets, // { [serverId]: { pendingDeletes, appliedTombstoneIds, lastTombstoneSyncMs, fileRevisions, deleteConflicts } }
+    serverBuckets: initialServerBuckets, // Server-specific queues, cursors and verified file revisions.
     tombstoneConflictNote: '',
     activeSpecialPanel: '', // '' | 'mirror' | 'rollback'
     rollbackSubTab: 'trash', // 'trash' | 'history'
@@ -320,7 +319,7 @@ function loadDirtyState() {
         }
         return {
             dirtyDatasets,
-            dirtyChatPaths: Array.isArray(p.dirtyChatPaths) ? p.dirtyChatPaths.slice(0, 50) : [],
+            dirtyChatPaths: Array.isArray(p.dirtyChatPaths) ? p.dirtyChatPaths : [],
             localDirtyLabels: Array.isArray(p.localDirtyLabels) ? p.localDirtyLabels.slice(0, 10) : [],
             offlineDirtyGuard: Boolean(p.offlineDirtyGuard),
         };
@@ -333,7 +332,7 @@ function saveDirtyState() {
     try {
         localStorage.setItem(STORAGE_DIRTY_KEY, JSON.stringify({
             dirtyDatasets: state.dirtyDatasets,
-            dirtyChatPaths: Array.from(state.dirtyChatPaths).slice(0, 50),
+            dirtyChatPaths: Array.from(state.dirtyChatPaths),
             localDirtyLabels: Array.from(state.localDirtyLabels).slice(0, 10),
             offlineDirtyGuard: state.offlineDirtyGuard,
         }));
@@ -437,7 +436,8 @@ function emptyServerBucket() {
     return {
         pendingDeletes: [],
         appliedTombstoneIds: [],
-        lastTombstoneSyncMs: 0,
+        cursors: {},
+        verified: true,
         fileRevisions: {},
         deleteConflicts: [],
     };
@@ -448,7 +448,20 @@ function loadServerBuckets() {
         const raw = localStorage.getItem(STORAGE_TOMBSTONE_KEY);
         if (!raw) return {};
         const p = JSON.parse(raw);
-        if (isPlainObject(p.buckets)) return p.buckets;
+        if (isPlainObject(p.buckets)) {
+            for (const b of Object.values(p.buckets)) {
+                if (b.verified === true) continue;
+                // 0.9.1 cached the entire remote list, including versions never seen locally.
+                b.fileRevisions = {};
+                b.cursors = {};
+                b.deleteConflicts = [...(b.deleteConflicts || []), ...(b.pendingDeletes || []).map(item => ({
+                    item, opId: item.opId, path: item.path, error: '旧版删除队列缺少可信基线，请重新确认。'
+                }))];
+                b.pendingDeletes = [];
+                b.verified = true;
+            }
+            return p.buckets;
+        }
         return {};
     } catch {
         return {};
@@ -464,6 +477,7 @@ function getServerBucket(serverId) {
     if (!Array.isArray(b.pendingDeletes)) b.pendingDeletes = [];
     if (!Array.isArray(b.appliedTombstoneIds)) b.appliedTombstoneIds = [];
     if (!isPlainObject(b.fileRevisions)) b.fileRevisions = {};
+    if (!isPlainObject(b.cursors)) b.cursors = {};
     if (!Array.isArray(b.deleteConflicts)) b.deleteConflicts = [];
     return b;
 }
@@ -473,16 +487,18 @@ function saveServerBuckets() {
         const trimmed = {};
         for (const [sid, b] of Object.entries(state.serverBuckets)) {
             trimmed[sid] = {
-                pendingDeletes: (b.pendingDeletes || []).slice(-100),
-                appliedTombstoneIds: (b.appliedTombstoneIds || []).slice(-300),
-                lastTombstoneSyncMs: Number(b.lastTombstoneSyncMs || 0),
-                fileRevisions: isPlainObject(b.fileRevisions) ? b.fileRevisions : {},
-                deleteConflicts: (b.deleteConflicts || []).slice(-30),
+                pendingDeletes: b.pendingDeletes || [],
+                appliedTombstoneIds: (b.appliedTombstoneIds || []).slice(-500),
+                cursors: b.cursors || {},
+                verified: true,
+                fileRevisions: b.fileRevisions || {},
+                deleteConflicts: b.deleteConflicts || [],
             };
         }
         localStorage.setItem(STORAGE_TOMBSTONE_KEY, JSON.stringify({ buckets: trimmed }));
-    } catch {
-        // ignore
+    } catch (err) {
+        state.tombstoneConflictNote = '本机无法保存删除队列，请检查存储空间。';
+        console.warn('[tt-cloud-sync] failed to persist sync metadata', err);
     }
 }
 
@@ -705,7 +721,7 @@ function getSelectedServer() {
     if (state.config.selectedServerId) {
         return state.servers.find((s) => s.server_device_id === state.config.selectedServerId) || null;
     }
-    return state.servers.length === 1 ? state.servers[0] : null;
+    return !state.config.requireServerChoice && state.servers.length === 1 ? state.servers[0] : null;
 }
 
 function buildSyncOptions(overrideDatasetIds = null) {
@@ -783,11 +799,14 @@ async function refreshServerAndCatalog() {
         if (state.servers.length > 0) {
             const exists = state.servers.some((s) => s.server_device_id === state.config.selectedServerId);
             if (!exists) {
-                if (state.servers.length === 1) {
-                    state.config.selectedServerId = state.servers[0].server_device_id;
-                    saveConfig();
-                } else {
+                if (state.config.selectedServerId) {
+                    clearAutoTimers();
+                    state.config.requireServerChoice = true;
                     state.config.selectedServerId = '';
+                    state.config.autoSyncEnabled = false;
+                    saveConfig();
+                } else if (!state.config.requireServerChoice && state.servers.length === 1) {
+                    state.config.selectedServerId = state.servers[0].server_device_id;
                     saveConfig();
                 }
             }
@@ -924,8 +943,8 @@ function summarizeReport(direction, report, files, triggerLabel, mode = 'Increme
         ? (direction === 'pull' ? '镜像拉取' : '镜像上传')
         : (direction === 'pull' ? '拉取' : '上传');
 
-    if (status === 'completed') {
-        const summary = result.summary || { files_total: 0, bytes_total: 0, files_deleted: 0 };
+    if (status === 'completed' && Number.isSafeInteger(result.summary?.files_total) && result.summary.files_total >= 0) {
+        const summary = result.summary;
         if (summary.files_total > 0 || summary.files_deleted > 0) {
             appendLog({
                 time: now,
@@ -968,12 +987,10 @@ function summarizeReport(direction, report, files, triggerLabel, mode = 'Increme
             error: friendly,
             safetyNote,
         });
-        return { ok: false, error: friendly, safetyNote, files };
+        return { ok: false, error: friendly, rawError: result.message, safetyNote, files };
     }
 
-    if (status === 'remote_request_accepted') {
-        return { ok: true, filesTotal: 0, filesDeleted: 0, bytesTotal: 0, files };
-    }
+
 
     const unexpectedMsg = `同步返回异常状态（${status}）`;
     appendLog({
@@ -1054,6 +1071,10 @@ async function runMirrorSync(direction) {
         showToast('当前服务器未开启镜像删除权限');
         return;
     }
+    const bucket = getServerBucket(server.server_device_id);
+    if (bucket.pendingDeletes.length || bucket.deleteConflicts.length || state.deleteJobs.size || hasUnpushedEdits()) {
+        return showToast('请先处理未完成的删除和本地修改，再执行镜像清理');
+    }
     if (direction === 'push' && !server.last_sync_ms) {
         showToast('新设备尚未完成过首次同步，已禁止以本机为准清理云端');
         return;
@@ -1090,11 +1111,9 @@ async function runMirrorSync(direction) {
             throw new Error(res.safetyNote ? `${res.error}（${res.safetyNote}）` : res.error);
         }
 
+        const verified = await verifyChatRevisions(server.server_device_id, targetIds, res.files);
         if (direction === 'push') {
-            acknowledgeUploadedSeqs(pushStartSnap, targetIds);
-        }
-        if (isHistoryApiConfigured() && targetIds.some((id) => id === 'chat.character.history' || id === 'chat.group.history')) {
-            await refreshChatRevisions(server.server_device_id);
+            confirmUpload(pushStartSnap, targetIds, res, verified);
         }
 
         state.statusTone = 'idle';
@@ -1142,6 +1161,9 @@ async function handleRemoveServer(serverId) {
         state.confirmUnpairServerId = '';
         if (state.config.selectedServerId === serverId) {
             state.config.selectedServerId = '';
+            state.config.requireServerChoice = true;
+            state.config.autoSyncEnabled = false;
+            clearAutoTimers();
             saveConfig();
         }
         showToast('已解绑该服务器');
@@ -1158,7 +1180,9 @@ function getHistoryApiBase() {
 }
 
 function isHistoryApiConfigured() {
-    return Boolean(getHistoryApiBase() && String(state.config.historyApiToken || '').trim());
+    const sid = getSelectedServer()?.server_device_id;
+    return Boolean(sid && (!state.config.historyServerId || state.config.historyServerId === sid)
+        && getHistoryApiBase() && String(state.config.historyApiToken || '').trim());
 }
 
 function formatHistoryFileName(relPath) {
@@ -1254,30 +1278,115 @@ function isFileNotFoundError(err) {
         || msg.includes('cannot find');
 }
 
-async function refreshChatRevisions(serverId) {
-    if (!serverId || !isHistoryApiConfigured()) return;
+const CHAT_DATASETS = ['chat.character.history', 'chat.group.history'];
+
+function chatTarget(path) {
+    const parts = String(path).split('/');
+    if (parts[0] !== 'default-user' || parts.some(s => !s || s === '..' || s === '.' || /[\\\x00]/.test(s))) return null;
+    if (!parts.at(-1).endsWith('.jsonl')) return null;
+    const name = parts.at(-1).slice(0, -6);
+    if (!name) return null;
+    if (parts.length === 4 && parts[1] === 'chats') return {kind:'character', characterId:parts[2], fileName:name};
+    if (parts.length === 3 && parts[1] === 'group chats') return {kind:'group', chatId:name};
+    return null;
+}
+
+// Hash native JSONL bytes, never a JSON reserialization. Limit WebView memory.
+async function localDigest(path, probeOnly = false) {
+    const target = chatTarget(path);
+    if (!target) throw new Error('聊天路径无效');
+    const rid = await tauriInvoke('open_chat_payload_jsonl', { target, allowNotFound: true });
+    if (rid === null) return null;
     try {
-        const res = await fetch(`${getHistoryApiBase()}/revisions?scope=chats`, {
-            method: 'GET',
-            headers: {
-                Authorization: `Bearer ${state.config.historyApiToken.trim()}`,
-            },
-        });
-        const data = await res.json().catch(() => ({}));
-        if (res.ok && isPlainObject(data.revisions)) {
-            const bucket = getServerBucket(serverId);
-            bucket.fileRevisions = data.revisions;
-            saveServerBuckets();
+        if (probeOnly) return 'exists';
+        const chunks = [];
+        let size = 0;
+        for (;;) {
+            const raw = await tauriInvoke('read_bytes', { rid });
+            if (!(raw instanceof ArrayBuffer || raw instanceof Uint8Array)) throw new Error('无法读取聊天原始数据');
+            const part = new Uint8Array(raw);
+            if (!part.length) break;
+            size += part.length;
+            if (size > 16 * 1024 * 1024) throw new Error('聊天过大，请手动核对删除');
+            chunks.push(part);
         }
-    } catch {
-        // non-fatal
+        const bytes = new Uint8Array(size);
+        let offset = 0;
+        for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+        const digest = await crypto.subtle.digest('SHA-256', bytes);
+        return Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, '0')).join('');
+    } finally {
+        await tauriInvoke('plugin:resources|close', { rid });
     }
+}
+
+function hashOf(value) {
+    const hash = String(value || '').replace(/^sha256:/i, '').toLowerCase();
+    return /^[0-9a-f]{64}$/.test(hash) ? hash : '';
+}
+
+async function verifyChatRevisions(serverId, ids, paths) {
+    const verified = new Set();
+    if (!ids.some(id => CHAT_DATASETS.includes(id)) || !isHistoryApiConfigured()) return verified;
+    const bucket = getServerBucket(serverId);
+    const candidates = new Set([...state.dirtyChatPaths, getCurrentChatRelPath(), ...paths]);
+    try {
+        const res = await fetch(getHistoryApiBase() + '/revisions?scope=chats', {
+            headers: { Authorization: 'Bearer ' + state.config.historyApiToken.trim() },
+        });
+        if (!res.ok) return verified;
+        const {revisions} = await res.json();
+        if (!isPlainObject(revisions)) return verified;
+        for (const path of candidates) {
+            if (!ids.includes(inferDatasetIdFromPath(path)) || !chatTarget(path)) continue;
+            const expected = hashOf(revisions[path]);
+            if (!expected) continue;
+            try {
+                if (await localDigest(path) !== expected) continue;
+                if (getSelectedServer()?.server_device_id !== serverId || bucket.pendingDeletes.some(d => d.path === path)) continue;
+                bucket.fileRevisions[path] = revisions[path];
+                verified.add(path);
+            } catch { /* Unknown bytes cannot authorize a deletion. */ }
+        }
+        saveServerBuckets();
+    } catch { /* Missing proof leaves the last known common version intact. */ }
+    return verified;
+}
+
+function confirmUpload(snapshot, ids, result, verified) {
+    const confirmed = ids.filter(id => {
+        const dirty = [...state.dirtyChatPaths].filter(path => inferDatasetIdFromPath(path) === id);
+        if (CHAT_DATASETS.includes(id) && isHistoryApiConfigured()) {
+            return dirty.length > 0 && dirty.every(p => verified.has(p));
+        }
+        if (!result.filesTotal) return false;
+        if (dirty.length) return dirty.every(p => result.files.includes(p));
+        return ids.length === 1 || result.files.some(p => inferDatasetIdFromPath(p) === id);
+    });
+    acknowledgeUploadedSeqs(snapshot, confirmed);
+}
+
+function selectServer(id) {
+    if (id !== state.config.selectedServerId) {
+        clearAutoTimers();
+        state.config.autoSyncEnabled = false;
+        state.historyCommits = [];
+        state.trashItems = [];
+        state.confirmMirrorDirection = '';
+        if (state.config.historyServerId !== id) {
+            state.config.historyApiUrl = '';
+            state.config.historyApiToken = '';
+        }
+    }
+    state.config.selectedServerId = id;
+    state.config.requireServerChoice = !id;
+    saveConfig();
 }
 
 function enqueueLocalDelete(entry) {
     if (!entry?.fileName) return;
     const server = getSelectedServer();
-    if (!server) return; // Never record deletes when no server is selected
+    if (!server || !isHistoryApiConfigured()) return;
 
     const requiredDataset = entry.type === 'group_chat' ? 'chat.group.history' : 'chat.character.history';
     const activeIds = getEffectiveDatasetIds();
@@ -1287,11 +1396,11 @@ function enqueueLocalDelete(entry) {
     if (!relPath) return;
 
     const bucket = getServerBucket(server.server_device_id);
-    if (bucket.pendingDeletes.some((d) => d.path === relPath)) return;
+    if (bucket.pendingDeletes.some(d => d.path === relPath) || bucket.deleteConflicts.some(d => d.path === relPath)) return;
 
     const opId = `op-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     const baseRevision = bucket.fileRevisions[relPath] || '';
-    bucket.pendingDeletes.push({
+    const item = {
         opId,
         type: entry.type,
         characterDir: entry.characterDir || '',
@@ -1299,99 +1408,133 @@ function enqueueLocalDelete(entry) {
         path: relPath,
         baseRevision,
         deletedAtMs: Date.now(),
-    });
-    state.dirtyChatPaths.delete(relPath);
+    };
+    const needsReview = !hashOf(baseRevision) || !state.config.autoSyncEnabled || !state.config.autoPushAfterChat;
+    if (needsReview) {
+        bucket.deleteConflicts.push({ opId, path:relPath, item, error:'缺少已核对的版本或自动上传已关闭，未发送删除请求。' });
+    } else {
+        bucket.pendingDeletes.push(item);
+    }
+    if (!needsReview && state.dirtyChatPaths.delete(relPath)) {
+        const others = [...state.dirtyChatPaths].some(p => inferDatasetIdFromPath(p) === requiredDataset);
+        if (!others) acknowledgeUploadedSeqs(snapshotDirtySeqs([requiredDataset]), [requiredDataset]);
+    }
     saveDirtyState();
     saveServerBuckets();
 
     // Only auto-send cloud delete when auto-sync is explicitly enabled
-    if (state.config.autoSyncEnabled && state.config.autoPushAfterChat && isHistoryApiConfigured()) {
+    if (needsReview) {
+        state.statusText = '删除待确认';
+        state.statusTone = 'pending';
+        renderAll();
+    } else if (!state.isSyncing) {
         flushPendingDeletes(server.server_device_id).catch(() => {});
     }
 }
 
-async function flushPendingDeletes(serverId, forceOpId = '') {
-    if (!serverId || !isHistoryApiConfigured()) return { flushed: 0, conflicts: 0 };
+function flushPendingDeletes(serverId, forceOpId = '', ids = getEffectiveDatasetIds()) {
+    // Serialize with pending requests, including any already in flight when a pull starts.
+    const previous = state.deleteJobs.get(serverId) || Promise.resolve();
+    const job = previous.then(() => sendDeletes(serverId, forceOpId, ids));
+    state.deleteJobs.set(serverId, job);
+    return job.finally(() => {
+        if (state.deleteJobs.get(serverId) === job) state.deleteJobs.delete(serverId);
+    });
+}
+
+async function sendDeletes(serverId, forceOpId, ids) {
     const bucket = getServerBucket(serverId);
-    if (bucket.pendingDeletes.length === 0 && !forceOpId) return { flushed: 0, conflicts: 0 };
-
-    if (state.isFlushingDeletes) {
-        state.pendingDeleteFlushAgain = true;
-        return { flushed: 0, conflicts: 0 };
-    }
-
-    state.isFlushingDeletes = true;
-    let flushed = 0;
-    let conflicts = 0;
-    try {
-        const queueSnapshot = [...bucket.pendingDeletes];
-        const remaining = [];
-        for (const item of queueSnapshot) {
-            try {
-                const res = await fetch(`${getHistoryApiBase()}/trash`, {
-                    method: 'POST',
-                    headers: {
-                        Authorization: `Bearer ${state.config.historyApiToken.trim()}`,
-                        'Content-Type': 'application/json',
-                    },
-                    body: JSON.stringify({
-                        opId: item.opId,
-                        type: item.type,
-                        characterDir: item.characterDir,
-                        fileName: item.fileName,
-                        path: item.path,
-                        baseRevision: item.baseRevision || '',
-                        deletedAtMs: item.deletedAtMs || Date.now(),
-                        deviceId: state.deviceId,
-                        deviceName: state.deviceName,
-                        force: Boolean(forceOpId && item.opId === forceOpId),
-                    }),
-                });
-                const data = await res.json().catch(() => ({}));
-                if (res.ok && data.ok) {
-                    if (data.record?.id && !bucket.appliedTombstoneIds.includes(data.record.id)) {
-                        bucket.appliedTombstoneIds.push(data.record.id);
-                    }
-                    delete bucket.fileRevisions[item.path];
-                    flushed += 1;
-                } else if (res.status === 409 && data.conflict) {
-                    conflicts += 1;
-                    if (!bucket.deleteConflicts.some((c) => c.opId === item.opId)) {
-                        bucket.deleteConflicts.push({
-                            opId: item.opId,
-                            path: item.path,
-                            reason: data.reason || 'revision_mismatch',
-                            error: data.error || '云端版本与本地删除基线不一致',
-                            item,
-                        });
-                    }
-                } else {
-                    remaining.push(item);
-                }
-            } catch {
-                remaining.push(item);
+    let flushed = 0, conflicts = 0;
+    const queueSnapshot = bucket.pendingDeletes.filter(item =>
+        forceOpId ? item.opId === forceOpId : ids.includes(inferDatasetIdFromPath(item.path)));
+    const remaining = [];
+    for (const item of queueSnapshot) {
+        if (!isHistoryApiConfigured() || getSelectedServer()?.server_device_id !== serverId) return {flushed, conflicts};
+        if (!forceOpId) {
+            let absent = false;
+            try { absent = await localDigest(item.path, true) === null; } catch { /* require confirmation */ }
+            if (!absent || !hashOf(item.baseRevision) || !state.config.autoSyncEnabled || !state.config.autoPushAfterChat) {
+                bucket.deleteConflicts.push({opId:item.opId,path:item.path,item,error:'无法确认本地已删除或自动同步已关闭，未发送。'});
+                continue;
             }
         }
-        // Preserve any items appended while flush was in-flight
-        const snapshotOpIds = new Set(queueSnapshot.map((i) => i.opId));
-        const newlyAdded = bucket.pendingDeletes.filter((i) => !snapshotOpIds.has(i.opId));
-        bucket.pendingDeletes = [...remaining, ...newlyAdded];
-        saveServerBuckets();
-    } finally {
-        state.isFlushingDeletes = false;
-        if (state.pendingDeleteFlushAgain) {
-            state.pendingDeleteFlushAgain = false;
-            flushPendingDeletes(serverId).catch(() => {});
+        if (getSelectedServer()?.server_device_id !== serverId || !isHistoryApiConfigured()) return {flushed,conflicts};
+        if (!forceOpId && !getEffectiveDatasetIds().includes(inferDatasetIdFromPath(item.path))) {
+            remaining.push(item);
+            continue;
+        }
+        try {
+            const res = await fetch(`${getHistoryApiBase()}/trash`, {
+                method: 'POST',
+                headers: {
+                    Authorization: `Bearer ${state.config.historyApiToken.trim()}`,
+                    'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                    opId: item.opId,
+                    type: item.type,
+                    characterDir: item.characterDir,
+                    fileName: item.fileName,
+                    path: item.path,
+                    baseRevision: item.baseRevision || '',
+                    deletedAtMs: item.deletedAtMs || Date.now(),
+                    deviceId: state.deviceId,
+                    deviceName: state.deviceName,
+                    force: Boolean(forceOpId && item.opId === forceOpId),
+                }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (res.ok && data.ok) {
+                if (data.record?.id && !bucket.appliedTombstoneIds.includes(data.record.id)) {
+                    bucket.appliedTombstoneIds.push(data.record.id);
+                }
+                delete bucket.fileRevisions[item.path];
+                flushed += 1;
+            } else if (res.status === 409 && data.conflict) {
+                conflicts += 1;
+                if (!bucket.deleteConflicts.some((c) => c.opId === item.opId)) {
+                    bucket.deleteConflicts.push({
+                        opId: item.opId,
+                        path: item.path,
+                        reason: data.reason || 'revision_mismatch',
+                        error: data.error || '云端版本与本地删除基线不一致',
+                        item,
+                    });
+                }
+            } else {
+                remaining.push(item);
+            }
+        } catch {
+            remaining.push(item);
         }
     }
+    // Preserve any items appended while flush was in-flight
+    const snapshotOpIds = new Set(queueSnapshot.map((i) => i.opId));
+    const newlyAdded = bucket.pendingDeletes.filter((i) => !snapshotOpIds.has(i.opId));
+    bucket.pendingDeletes = [...remaining, ...newlyAdded];
+    if (forceOpId && remaining.length) {
+        bucket.pendingDeletes = bucket.pendingDeletes.filter(i => i.opId !== forceOpId);
+        const item = remaining[0];
+        bucket.deleteConflicts.push({opId:item.opId, path:item.path, item, error:'未收到删除确认，请核对回收站后重试。'});
+    }
+    saveServerBuckets();
+    if (!state.isSyncing && (bucket.pendingDeletes.length || bucket.deleteConflicts.length)) {
+        state.statusTone = 'pending';
+        state.statusText = '删除待处理';
+        renderAll();
+    }
+
     return { flushed, conflicts };
 }
 
 async function resolveDeleteConflict(serverId, opId, action) {
+    if (!isHistoryApiConfigured() || serverId !== getSelectedServer()?.server_device_id) return showToast('请先核对当前服务器的回收站接口');
+    if (state.isSyncing || state.isGenerating || state.deleteJobs.has(serverId)) return showToast('请等待当前操作结束');
     const bucket = getServerBucket(serverId);
     const idx = bucket.deleteConflicts.findIndex((c) => c.opId === opId);
     if (idx < 0) return;
     const conflict = bucket.deleteConflicts[idx];
+    if (action === 'force_trash' && !window.confirm('确认把云端当前版本移入回收站？\n' + conflict.path)) return;
     bucket.deleteConflicts.splice(idx, 1);
 
     if (action === 'keep_cloud') {
@@ -1435,8 +1578,11 @@ async function syncRemoteTombstones(serverId, targetDatasetIds) {
     const bucket = getServerBucket(serverId);
     const appliedSet = new Set(bucket.appliedTombstoneIds);
 
+    const requested = CHAT_DATASETS.filter(id => targetDatasetIds.includes(id));
+    const since = Math.min(...requested.map(id => bucket.cursors[id] || 0));
+    const advance = {...bucket.cursors};
     try {
-        const res = await fetch(`${getHistoryApiBase()}/changes?since=${bucket.lastTombstoneSyncMs}`, {
+        const res = await fetch(getHistoryApiBase() + '/changes?since=' + since, {
             method: 'GET',
             headers: {
                 Authorization: `Bearer ${state.config.historyApiToken.trim()}`,
@@ -1449,30 +1595,30 @@ async function syncRemoteTombstones(serverId, targetDatasetIds) {
             return result;
         }
 
-        let safeMaxTs = bucket.lastTombstoneSyncMs;
-        let hitBlocked = false;
-
+        if (serverId !== getSelectedServer()?.server_device_id) throw new Error('服务器已切换');
         for (const t of data.changes) {
             const ts = Number(t.updatedAtMs || t.deletedAtMs || 0);
-            if (t.status !== 'deleted') {
-                if (!hitBlocked && ts > safeMaxTs) safeMaxTs = ts;
-                continue;
-            }
-
+            if (!t.id || !Number.isSafeInteger(ts) || ts <= 0) throw new Error('删除记录无效');
             const dsId = t.type === 'group_chat' ? 'chat.group.history' : 'chat.character.history';
-            if (!targetDatasetIds.includes(dsId)) continue;
+            if (!requested.includes(dsId) || ts <= (bucket.cursors[dsId] || 0)) continue;
+            advance[dsId] = Math.max(advance[dsId] || 0, ts);
+            if (t.status !== 'deleted') continue;
+            if (!chatTarget(t.path) || t.path !== buildChatRelPath(t.type, t.characterDir, t.fileName)
+                || inferDatasetIdFromPath(t.path) !== dsId || !['chat','group_chat'].includes(t.type)) {
+                throw new Error('删除路径与聊天标识不符');
+            }
 
             if (t.deviceId === state.deviceId || appliedSet.has(t.id)) {
                 appliedSet.add(t.id);
-                if (!hitBlocked && ts > safeMaxTs) safeMaxTs = ts;
+
                 continue;
             }
 
             // Per-file conflict check: only skip if THIS specific chat has unpushed local edits
-            if (state.dirtyChatPaths.has(t.path) || (state.offlineDirtyGuard && hasUnpushedEdits([dsId]))) {
+            if (state.isGenerating || state.dirtyChatPaths.has(t.path) || (state.offlineDirtyGuard && hasUnpushedEdits([dsId]))) {
                 result.blockedPushDatasets.add(dsId);
                 result.conflictPaths.push(t.path);
-                hitBlocked = true;
+
                 continue;
             }
 
@@ -1480,7 +1626,16 @@ async function syncRemoteTombstones(serverId, targetDatasetIds) {
             try {
                 let deleteOk = false;
                 try {
-                    if (t.type === 'chat' && t.characterDir && t.fileName) {
+                    const local = await localDigest(t.path);
+                    if (local !== null && (local !== hashOf(bucket.fileRevisions[t.path]) ||
+                        state.dirtyChatPaths.has(t.path) || state.isGenerating)) {
+                        result.blockedPushDatasets.add(dsId);
+                        result.conflictPaths.push(t.path);
+                        continue;
+                    }
+                    if (local === null) {
+                        deleteOk = true;
+                    } else if (t.type === 'chat' && t.characterDir && t.fileName) {
                         await tauriInvoke('delete_chat', {
                             character_name: t.characterDir,
                             file_name: t.fileName,
@@ -1499,7 +1654,7 @@ async function syncRemoteTombstones(serverId, targetDatasetIds) {
                         console.warn('[tt-cloud-sync] remote delete failed:', t.path, delErr);
                         result.blockedPushDatasets.add(dsId);
                         result.failedPaths.push(t.path);
-                        hitBlocked = true;
+
                     }
                 }
 
@@ -1507,16 +1662,16 @@ async function syncRemoteTombstones(serverId, targetDatasetIds) {
                     appliedSet.add(t.id);
                     delete bucket.fileRevisions[t.path];
                     result.applied += 1;
-                    if (!hitBlocked && ts > safeMaxTs) safeMaxTs = ts;
+
                 }
             } finally {
                 state.isApplyingRemoteDelete = false;
             }
         }
 
-        bucket.appliedTombstoneIds = Array.from(appliedSet);
-        if (safeMaxTs > bucket.lastTombstoneSyncMs) {
-            bucket.lastTombstoneSyncMs = safeMaxTs;
+        bucket.appliedTombstoneIds = [...new Set([...bucket.appliedTombstoneIds, ...appliedSet])];
+        for (const id of requested) {
+            if (!result.blockedPushDatasets.has(id)) bucket.cursors[id] = advance[id] || 0;
         }
         saveServerBuckets();
     } catch (err) {
@@ -1626,62 +1781,97 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
     startSuppressingNativeProgressPopup();
     renderAll();
 
+    const serverId = server.server_device_id;
+    const startSeq = snapshotDirtySeqs(effectiveIds);
+    const jobPaths = new Set(state.dirtyChatPaths);
     let syncSucceeded = false;
+    let followScope = [];
+    const ensureTarget = () => {
+        if (state.isGenerating || getSelectedServer()?.server_device_id !== serverId) throw new Error('生成中或目标服务器发生变化，请稍后重新同步');
+        if (!isManual && (!state.config.autoSyncEnabled || effectiveIds.some(id => !getEffectiveDatasetIds().includes(id)))) {
+            throw new Error('自动同步设置已改变，本轮已取消');
+        }
+    };
 
     try {
         let pulledFilesTotal = 0;
         let pulledPaths = [];
         let pushedFilesTotal = 0;
-        let blockedPushDatasets = new Set();
-
-        const includesChat = effectiveIds.includes('chat.character.history') || effectiveIds.includes('chat.group.history');
-
-        // Propagate explicit chat deletions BEFORE both pull and push (only when chat datasets are in scope)
-        if (isHistoryApiConfigured() && includesChat) {
-            await flushPendingDeletes(server.server_device_id);
-            const tombRes = await syncRemoteTombstones(server.server_device_id, effectiveIds);
-            blockedPushDatasets = tombRes.blockedPushDatasets;
-            if (tombRes.conflictPaths.length > 0 || tombRes.failedPaths.length > 0) {
-                state.tombstoneConflictNote = tombRes.conflictPaths.length > 0
-                    ? `检测到 ${tombRes.conflictPaths.length} 个聊天存在“对端已删 + 本机已改”冲突，已暂停该聊天数据集上传以防复活。`
-                    : `部分远端删除未能落地，已暂停对应聊天数据集上传以防复活。`;
+        const blocked = new Set();
+        const hasChat = effectiveIds.some(id => CHAT_DATASETS.includes(id));
+        const bucket = getServerBucket(serverId);
+        const pending = () => {
+            for (const item of [...bucket.pendingDeletes, ...bucket.deleteConflicts]) {
+                const id = inferDatasetIdFromPath(item.path);
+                if (effectiveIds.includes(id)) blocked.add(id);
             }
+        };
+        if (hasChat && isHistoryApiConfigured()) {
+            await flushPendingDeletes(serverId, '', effectiveIds);
+            ensureTarget();
+            pending();
+            const available = effectiveIds.filter(id => !blocked.has(id));
+            const tomb = await syncRemoteTombstones(serverId, available);
+            for (const id of tomb.blockedPushDatasets) blocked.add(id);
+            if (tomb.conflictPaths.length) {
+                state.tombstoneConflictNote = '本机版本与删除记录无法核对，请先备份本地副本并检查回收站：'
+                    + tomb.conflictPaths.slice(0, 3).map(formatHistoryFileName).join('、');
+            }
+            pending();
+        } else if (hasChat) {
+            pending();
         }
-
-        if (action === 'pull' || action === 'both') {
-            const { report, files } = await runSingleOperation('pull', server, 'Incremental', effectiveIds);
-            const res = summarizeReport('pull', report, files, triggerLabel);
+        const currentScope = () => {
+            ensureTarget();
+            pending();
+            return effectiveIds.filter(id => !blocked.has(id));
+        };
+        const checked = async (direction, ids) => {
+            const {report, files} = await runSingleOperation(direction, server, 'Incremental', ids);
+            const res = summarizeReport(direction, report, files, triggerLabel);
             if (!res.ok) {
-                throw new Error(res.safetyNote ? `${res.error}（${res.safetyNote}）` : res.error);
+                const error = new Error(res.safetyNote ? res.error + '（' + res.safetyNote + '）' : res.error);
+                error.rawError = res.rawError;
+                throw error;
             }
-            pulledFilesTotal = res.filesTotal;
-            pulledPaths = res.files;
-        }
-
-        if (action === 'push' || action === 'both') {
-            const pushIds = effectiveIds.filter((id) => !blockedPushDatasets.has(id));
-            if (pushIds.length > 0) {
-                const pushStartSnap = snapshotDirtySeqs(pushIds);
-                const { report, files } = await runSingleOperation('push', server, 'Incremental', pushIds);
-                const res = summarizeReport('push', report, files, triggerLabel);
-                if (!res.ok) {
-                    throw new Error(res.safetyNote ? `${res.error}（${res.safetyNote}）` : res.error);
-                }
-                pushedFilesTotal = res.filesTotal;
-                // Only clear dirty state for datasets actually synced when files were uploaded or manual confirmation
-                if (pushedFilesTotal > 0 || isManual) {
-                    acknowledgeUploadedSeqs(pushStartSnap, pushIds);
-                }
+            files.forEach(path => jobPaths.add(path));
+            return res;
+        };
+        // Do not pull over local edits. A two-way operation may still push them first.
+        const deferred = currentScope().filter(id => hasUnpushedEdits([id]));
+        if (action !== 'push') {
+            const pullIds = currentScope().filter(id => !deferred.includes(id));
+            if (pullIds.length) {
+                const res = await checked('pull', pullIds);
+                pulledFilesTotal = res.filesTotal;
+                pulledPaths = res.files;
             }
         }
-
-        if (isHistoryApiConfigured() && includesChat) {
-            await refreshChatRevisions(server.server_device_id);
+        const pushIds = action === 'pull' ? [] : currentScope();
+        const pushStartSnap = snapshotDirtySeqs(pushIds);
+        const pushed = pushIds.length ? await checked('push', pushIds) : null;
+        const verified = await verifyChatRevisions(serverId, currentScope(), jobPaths);
+        if (pushed) {
+            pushedFilesTotal = pushed.filesTotal;
+            confirmUpload(pushStartSnap, pushIds, pushed, verified);
         }
-
-        syncSucceeded = true;
-        state.statusTone = state.offlineDirtyGuard ? 'pending' : (hasUnpushedEdits() ? 'pending' : 'idle');
-        state.statusText = state.offlineDirtyGuard ? '待确认' : (hasUnpushedEdits() ? '待上传' : '已同步');
+        // Finish a deferred pull only after upload confirmation.
+        if (action === 'both' && deferred.length) {
+            const safe = currentScope().filter(id => deferred.includes(id) && !hasUnpushedEdits([id]));
+            if (safe.length) {
+                const res = await checked('pull', safe);
+                pulledFilesTotal += res.filesTotal;
+                pulledPaths.push(...res.files);
+                if (res.filesTotal) await verifyChatRevisions(serverId, safe, res.files);
+            }
+        }
+        const active = currentScope();
+        followScope = active.filter(id => (state.dirtyDatasets[id]?.seq || 0) > (startSeq[id] || 0));
+        syncSucceeded = active.length > 0;
+        const pendingEdits = hasUnpushedEdits(active);
+        const partial = blocked.size > 0 || pendingEdits;
+        state.statusTone = partial || hasUnpushedEdits() ? 'pending' : 'idle';
+        state.statusText = blocked.size ? '同步受阻' : hasUnpushedEdits() ? '待上传' : '已同步';
         const nowMs = Date.now();
         if (action === 'pull') {
             state.lastSyncBanner = {
@@ -1705,11 +1895,19 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
                 timeMs: nowMs,
             };
         }
+        if (partial) {
+            const message = blocked.size
+                ? '聊天同步已暂停，请检查删除冲突、未送达的删除请求或回收站接口。'
+                : '仍有本地改动未核实，本次未确认全部上传。请核对两端版本。';
+            if (blocked.size && !state.tombstoneConflictNote) state.tombstoneConflictNote = message;
+            state.lastSyncBanner = {ok:false, text:message, timeMs:nowMs};
+            if (isManual) showToast(message);
+        }
         await refreshServerAndCatalog();
 
-        if (pulledFilesTotal > 0) {
-            await handlePostPullRefresh(pulledFilesTotal, pulledPaths, !isManual);
-        } else if (isManual) {
+        if (pulledFilesTotal > 0 && !state.isGenerating && !hasUnpushedEdits(CHAT_DATASETS)) {
+            await handlePostPullRefresh(pulledFilesTotal, pulledPaths, !isManual || partial);
+        } else if (isManual && !partial) {
             if (pushedFilesTotal > 0) {
                 showToast(`已上传 ${pushedFilesTotal} 个更新到云端`);
             } else {
@@ -1719,9 +1917,10 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
     } catch (err) {
         const rawMsg = String(err?.message || err);
         const msg = translateSyncError(rawMsg);
+        const transient = isTransientSyncError(err?.rawError || rawMsg);
 
         // Silent single retry ONLY for transient background errors (re-checking guards before retry)
-        if (!isManual && retryAttempt < 1 && isTransientSyncError(rawMsg) && state.config.autoSyncEnabled) {
+        if (!isManual && retryAttempt < 1 && transient && state.config.autoSyncEnabled) {
             state.isSyncing = false;
             state.activeDirection = null;
             state.progress = null;
@@ -1735,12 +1934,15 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
                 if (!state.config.autoSyncEnabled || state.isGenerating || state.isSyncing) return;
                 if (getSelectedServer()?.server_device_id !== expectedServerId) return;
                 if (action === 'pull' && (state.offlineDirtyGuard || hasUnpushedEdits())) return;
-                runSync(action, triggerLabel, retryAttempt + 1, overrideDatasetIds);
+                const remaining = effectiveIds.filter(id => getEffectiveDatasetIds().includes(id));
+                if (remaining.length && (action !== 'push' || state.config.autoPushAfterChat)) {
+                    runSync(action, triggerLabel, retryAttempt + 1, remaining);
+                }
             }, AUTO_RETRY_DELAY_MS);
             return;
         }
 
-        if (!isManual && isTransientSyncError(rawMsg)) {
+        if (!isManual && transient) {
             state.statusTone = 'pending';
             state.statusText = hasUnpushedEdits() ? '待确认' : '待重连';
             if (hasUnpushedEdits()) {
@@ -1767,24 +1969,22 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
         stopSuppressingNativeProgressPopup();
         renderAll();
 
-        // Only drain follow-up auto-push after a SUCCESSFUL sync (prevents perpetual retry on permanent errors)
-        const needFollowUpPush = syncSucceeded && (
-            state.pendingAutoPush
-            || (hasUnpushedEdits() && state.config.autoSyncEnabled && state.config.autoPushAfterChat && !state.offlineDirtyGuard)
-        );
-        if (needFollowUpPush && state.config.autoSyncEnabled && state.config.autoPushAfterChat && !state.isGenerating && !state.offlineDirtyGuard) {
-            state.pendingAutoPush = false;
-            const followUpServerId = server.server_device_id;
-            if (state.pushDebounceTimer) clearTimeout(state.pushDebounceTimer);
-            state.pushDebounceTimer = setTimeout(() => {
-                state.pushDebounceTimer = null;
-                if (!state.config.autoSyncEnabled || !state.config.autoPushAfterChat || state.isGenerating || state.isSyncing) return;
-                if (getSelectedServer()?.server_device_id !== followUpServerId) return;
-                if (hasUnpushedEdits()) {
-                    runSync('push', '自动');
-                }
-            }, 2000);
+        // Only edits newer than this run can schedule a follow-up. A skipped or
+        // unchanged file must never create a self-sustaining retry timer.
+        if (syncSucceeded && state.config.autoSyncEnabled && state.config.autoPushAfterChat
+            && !state.offlineDirtyGuard && !state.isGenerating && !state.pushDebounceTimer) {
+            const newer = followScope.filter(id => hasUnpushedEdits([id]));
+            if (newer.length) {
+                state.pushDebounceTimer = setTimeout(() => {
+                    state.pushDebounceTimer = null;
+                    if (state.isGenerating || state.isSyncing || !state.config.autoSyncEnabled
+                        || !state.config.autoPushAfterChat || getSelectedServer()?.server_device_id !== serverId) return;
+                    const ids = newer.filter(id => getEffectiveDatasetIds().includes(id) && hasUnpushedEdits([id]));
+                    if (ids.length) runSync('push', '自动', 0, ids);
+                }, 2000);
+            }
         }
+        state.pendingAutoPush = false;
     }
 }
 
@@ -1865,7 +2065,7 @@ function scheduleAutoPush(customLabel = '', datasetId = '') {
 function triggerAutoPull(reason) {
     if (!state.config.autoSyncEnabled || !getSelectedServer()) return;
     // Never silently pull over unpushed offline/dirty local edits
-    if (state.offlineDirtyGuard || hasUnpushedEdits()) return;
+    if (state.offlineDirtyGuard || hasUnpushedEdits(getEffectiveDatasetIds())) return;
     if (state.isGenerating) {
         state.pendingAutoPull = true;
         return;
@@ -1889,7 +2089,8 @@ function bindSillyTavernEvents() {
             } else if (state.pendingAutoPush) {
                 state.pendingAutoPush = false;
                 if (state.config.autoSyncEnabled && state.config.autoPushAfterChat && !state.offlineDirtyGuard) {
-                    runSync('push', '自动');
+                    const ids = (state.scheduledPushDatasetIds || []).filter(id => getEffectiveDatasetIds().includes(id));
+                    if (ids.length && state.scheduledPushServerId === getSelectedServer()?.server_device_id) runSync('push', '自动', 0, ids);
                 }
             }
         };
@@ -2006,8 +2207,7 @@ async function handlePairSubmit(pairUri) {
             locale,
         });
         if (paired?.server_device_id) {
-            state.config.selectedServerId = paired.server_device_id;
-            saveConfig();
+            selectServer(paired.server_device_id);
         }
         state.activeTab = 'sync';
         showToast('云端中心绑定成功！');
@@ -2188,7 +2388,7 @@ function renderProgressOnly() {
 
 function renderSyncTab(server) {
     if (!server) {
-        const multiNeedSelect = state.servers.length > 1;
+        const multiNeedSelect = state.servers.length > 0;
         return `
             <div class="ttcs-card">
                 <div class="ttcs-section-title">${multiNeedSelect ? '请重新选择目标服务器' : '尚未绑定云端中心'}</div>
@@ -2694,8 +2894,8 @@ function renderServerTab(server) {
         ${state.servers.length > 0 ? `
             <div class="ttcs-card">
                 <div class="ttcs-section-title">已绑定的云端服务器</div>
-                ${state.servers.length > 1 ? `
-                    <select class="ttcs-select" id="ttcs-server-select">
+                ${state.servers.length > 1 || !server ? `
+                    <select class="ttcs-select" id="ttcs-server-select" ${state.isSyncing || state.deleteJobs.size ? 'disabled' : ''}>
                         ${!server ? '<option value="" selected>-- 请选择目标服务器 --</option>' : ''}
                         ${state.servers.map((s) => `
                             <option value="${escapeHtml(s.server_device_id)}" ${s.server_device_id === server?.server_device_id ? 'selected' : ''}>
@@ -2863,8 +3063,7 @@ function bindPanelInteractions() {
     });
 
     panelEl.querySelector('#ttcs-server-select')?.addEventListener('change', (e) => {
-        state.config.selectedServerId = e.target.value;
-        saveConfig();
+        selectServer(e.target.value);
         renderAll();
     });
 
@@ -2974,6 +3173,10 @@ function bindPanelInteractions() {
     panelEl.querySelector('#ttcs-hist-save')?.addEventListener('click', async () => {
         const url = (panelEl.querySelector('#ttcs-hist-url')?.value || '').trim().replace(/\/+$/, '');
         const token = (panelEl.querySelector('#ttcs-hist-token')?.value || '').trim();
+        if (state.isSyncing || state.deleteJobs.size) return showToast('请等待当前操作结束');
+        const selected = getSelectedServer();
+        if (!selected) return showToast('请先选择服务器');
+        state.config.historyServerId = selected.server_device_id;
         state.config.historyApiUrl = url;
         state.config.historyApiToken = token;
         saveConfig();
@@ -3188,11 +3391,9 @@ async function init() {
     await refreshServerAndCatalog();
 
     const initialServer = getSelectedServer();
-    if (state.tauriAvailable && initialServer && isHistoryApiConfigured()) {
-        const bucket = getServerBucket(initialServer.server_device_id);
-        if (Object.keys(bucket.fileRevisions).length === 0) {
-            refreshChatRevisions(initialServer.server_device_id).catch(() => {});
-        }
+    if (initialServer && isHistoryApiConfigured() && !state.config.historyServerId) {
+        state.config.historyServerId = initialServer.server_device_id;
+        saveConfig();
     }
 
     if (state.tauriAvailable && state.config.autoSyncEnabled && state.config.autoPullOnStart && initialServer) {
