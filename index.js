@@ -1,9 +1,9 @@
-// TT Cloud Sync (tt-cloud-sync)
+// TT Cloud Sync (tt-cloud-sync) v0.2.0
 // Single-source-of-truth cloud sync frontend extension for TauriTavern (powered by TT-Sync).
 
 const STORAGE_CONFIG_KEY = 'tt_cloud_sync_config_v1';
 const STORAGE_LOGS_KEY = 'tt_cloud_sync_logs_v1';
-const MAX_LOGS = 5;
+const MAX_LOGS = 10;
 const FOCUS_PULL_COOLDOWN_MS = 15_000;
 
 const PHASE_LABELS = {
@@ -14,22 +14,102 @@ const PHASE_LABELS = {
     Deleting: '清理文件',
 };
 
-const DATASET_LABELS = {
-    'chat.character.history': '角色聊天记录',
-    'chat.group.history': '群聊记录',
-    'character.cards': '角色卡',
-    'character.groups': '群组配置',
-    'world_info': '世界书',
-    'presets': '预设',
-    'quick_replies': '快速回复',
-    'personas': '用户人设',
-    'themes': '界面主题',
-    'backgrounds': '背景图片',
-    'sprites': '角色立绘',
-    'settings': '酒馆设置',
-    'extensions': '扩展插件',
-    'secrets': 'API 密钥',
-};
+// Matches TauriTavern's native dataset categorization & Chinese labels
+const DATASET_GROUPS = [
+    {
+        id: 'core',
+        title: '核心',
+        items: [
+            { id: 'settings.core', label: '核心设置' },
+            { id: 'settings.appearance', label: '当前外观与主题' },
+            { id: 'settings.presets', label: '当前预设与提示词' },
+            { id: 'settings.layout', label: '当前布局' },
+            { id: 'chat.character.history', label: '角色聊天' },
+            { id: 'chat.group.metadata', label: '群组元数据' },
+            { id: 'chat.group.history', label: '群聊' },
+            { id: 'character.cards', label: '角色卡' },
+            { id: 'character.avatars', label: '用户设定' },
+            { id: 'world.info', label: '世界信息' },
+            { id: 'quick.replies', label: '快速回复' },
+        ],
+    },
+    {
+        id: 'presets',
+        title: '预设与提示词',
+        items: [
+            { id: 'preset.openai', label: 'OpenAI 预设' },
+            { id: 'preset.novelai', label: 'NovelAI 预设' },
+            { id: 'preset.textgen', label: 'TextGen 预设' },
+            { id: 'preset.kobold', label: 'KoboldAI 预设' },
+            { id: 'prompt.instruct', label: '指令提示词' },
+            { id: 'prompt.context', label: '上下文提示词' },
+            { id: 'prompt.sysprompt', label: '系统提示词' },
+            { id: 'prompt.reasoning', label: '推理提示词' },
+        ],
+    },
+    {
+        id: 'media',
+        title: '外观、媒体与文件',
+        items: [
+            { id: 'ui.themes', label: '界面主题' },
+            { id: 'ui.moving', label: '自定义布局 (MovingUI)' },
+            { id: 'media.backgrounds', label: '背景图片' },
+            { id: 'media.assets', label: '角色素材与资源' },
+            { id: 'media.thumbnails', label: '缩略图缓存' },
+            { id: 'media.user_images', label: '用户图片' },
+            { id: 'user.files', label: '用户文件' },
+            { id: 'user.workflows', label: '用户工作流' },
+        ],
+    },
+    {
+        id: 'extensions',
+        title: '扩展与本地数据',
+        items: [
+            { id: 'extensions.local', label: '本地扩展' },
+            { id: 'extensions.third_party', label: '第三方扩展' },
+            { id: 'extensions.sources', label: '扩展源配置' },
+            { id: 'extensions.store', label: '扩展存储数据' },
+            { id: 'database', label: '数据库' },
+            { id: 'vectors', label: '向量知识库' },
+            { id: 'backups', label: '本地备份' },
+        ],
+    },
+    {
+        id: 'agent',
+        title: 'Agent 工作区',
+        items: [
+            { id: 'agent.profiles', label: 'Agent 配置档' },
+            { id: 'agent.llm_connections', label: 'Agent 模型连接' },
+            { id: 'agent.skills', label: 'Agent 技能' },
+            { id: 'agent.persistent_state', label: 'Agent 持久状态' },
+            { id: 'agent.run_journal', label: 'Agent 运行日志' },
+            { id: 'agent.run_context', label: 'Agent 运行上下文' },
+            { id: 'agent.run_workspace_projection', label: 'Agent 工作区摘要' },
+            { id: 'agent.run_tool_io', label: 'Agent 工具输入输出' },
+            { id: 'agent.workspace_outputs', label: 'Agent 产出文件' },
+            { id: 'agent.workspace_scratch', label: 'Agent 临时草稿' },
+            { id: 'agent.tasks', label: 'Agent 任务清单' },
+            { id: 'agent.model_responses', label: 'Agent 模型原始响应' },
+            { id: 'agent.checkpoints', label: 'Agent 检查点' },
+        ],
+    },
+    {
+        id: 'sensitive',
+        title: '敏感配置',
+        items: [
+            { id: 'secrets.api_keys', label: 'API 密钥（按需勾选）' },
+        ],
+    },
+];
+
+const CHAT_PRESET_IDS = [
+    'chat.character.history',
+    'chat.group.metadata',
+    'chat.group.history',
+    'character.cards',
+    'character.avatars',
+    'world.info',
+];
 
 const DEFAULT_CONFIG = {
     selectedServerId: '',
@@ -41,7 +121,6 @@ const DEFAULT_CONFIG = {
     datasetIds: [],
     datasetPolicyVersion: 1,
     showFloatingPill: true,
-    onboardingDismissed: false,
 };
 
 const state = {
@@ -50,6 +129,7 @@ const state = {
     tauriAvailable: false,
     servers: [],
     catalog: null,
+    activeTab: 'sync', // sync | scope | logs | server
     isSyncing: false,
     isGenerating: false,
     pendingAutoPush: false,
@@ -58,14 +138,11 @@ const state = {
     localDirtyLabels: new Set(),
     lastFocusPullAt: 0,
     pushDebounceTimer: null,
-    activeJobId: null,
     activeDirection: null,
     activePaths: new Set(),
     progress: null,
     panelOpen: false,
-    showOnboarding: false,
-    showDatasets: false,
-    statusTone: 'unconfigured', // unconfigured | idle | syncing | pending | error
+    statusTone: 'unconfigured',
     statusText: '未绑定',
     lastError: '',
     unlistenSyncJob: null,
@@ -136,8 +213,7 @@ function getCurrentChatLabel() {
             if (grp?.name) return `群聊:${grp.name}`;
         }
         if (ctx.characterId !== undefined && ctx.characterId !== null && ctx.characters?.[ctx.characterId]) {
-            const ch = ctx.characters[ctx.characterId];
-            return ch?.name || '';
+            return ctx.characters[ctx.characterId]?.name || '';
         }
     } catch {
         // ignore
@@ -147,8 +223,7 @@ function getCurrentChatLabel() {
 
 function getCurrentChatFileHint() {
     const ctx = getSTContext();
-    if (!ctx) return '';
-    return String(ctx.chatId || '').trim();
+    return ctx ? String(ctx.chatId || '').trim() : '';
 }
 
 // -------------------- Storage & Formatting --------------------
@@ -157,8 +232,7 @@ function loadConfig() {
     try {
         const raw = localStorage.getItem(STORAGE_CONFIG_KEY);
         if (!raw) return { ...DEFAULT_CONFIG };
-        const parsed = JSON.parse(raw);
-        return { ...DEFAULT_CONFIG, ...parsed };
+        return { ...DEFAULT_CONFIG, ...JSON.parse(raw) };
     } catch {
         return { ...DEFAULT_CONFIG };
     }
@@ -183,13 +257,17 @@ function loadLogs() {
     }
 }
 
-function appendLog(entry) {
-    state.logs = [entry, ...state.logs].slice(0, MAX_LOGS);
+function saveLogs() {
     try {
         localStorage.setItem(STORAGE_LOGS_KEY, JSON.stringify(state.logs));
     } catch {
         // ignore
     }
+}
+
+function appendLog(entry) {
+    state.logs = [entry, ...state.logs].slice(0, MAX_LOGS);
+    saveLogs();
 }
 
 function escapeHtml(str) {
@@ -216,12 +294,6 @@ function formatTime(ts) {
     return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
-function getDatasetLabel(id) {
-    if (DATASET_LABELS[id]) return DATASET_LABELS[id];
-    if (id.startsWith('chat.')) return `聊天 (${id})`;
-    return id;
-}
-
 function translateSyncError(rawMessage) {
     const msg = String(rawMessage || '未知错误');
     const lower = msg.toLowerCase();
@@ -240,22 +312,99 @@ function translateSyncError(rawMessage) {
     return msg;
 }
 
-// -------------------- Server & Catalog Loading --------------------
+// -------------------- Dataset Catalog Helpers --------------------
 
-function getSelectedServer() {
-    if (!state.servers.length) return null;
-    const found = state.servers.find((s) => s.server_device_id === state.config.selectedServerId);
-    return found || state.servers[0];
+function getSupportedDatasetIds() {
+    if (Array.isArray(state.catalog?.supported_dataset_ids) && state.catalog.supported_dataset_ids.length > 0) {
+        return state.catalog.supported_dataset_ids;
+    }
+    return DATASET_GROUPS.flatMap((g) => g.items.map((item) => item.id));
+}
+
+function getGroupedDatasets() {
+    const supportedSet = new Set(getSupportedDatasetIds());
+    const seen = new Set();
+    const groups = [];
+
+    for (const group of DATASET_GROUPS) {
+        const items = group.items.filter((item) => {
+            if (!supportedSet.has(item.id)) return false;
+            seen.add(item.id);
+            return true;
+        });
+        if (items.length > 0) {
+            groups.push({ id: group.id, title: group.title, items });
+        }
+    }
+
+    const extra = Array.from(supportedSet)
+        .filter((id) => !seen.has(id))
+        .map((id) => ({ id, label: id }));
+    if (extra.length > 0) {
+        groups.push({ id: 'other', title: '其他数据集', items: extra });
+    }
+
+    return groups;
 }
 
 function getEffectiveDatasetIds() {
+    const supportedSet = new Set(getSupportedDatasetIds());
     if (Array.isArray(state.config.datasetIds) && state.config.datasetIds.length > 0) {
-        return state.config.datasetIds;
+        const filtered = state.config.datasetIds.filter((id) => supportedSet.has(id));
+        if (filtered.length > 0) return filtered;
     }
-    const supported = state.catalog?.supported_dataset_ids || [];
-    const chatIds = supported.filter((id) => id.startsWith('chat.'));
+    const chatIds = ['chat.character.history', 'chat.group.metadata', 'chat.group.history'].filter((id) => supportedSet.has(id));
     if (chatIds.length > 0) return chatIds;
     return state.catalog?.default_dataset_ids || ['chat.character.history'];
+}
+
+function applyDatasetPreset(presetKey) {
+    const supported = getSupportedDatasetIds();
+    const supportedSet = new Set(supported);
+    let next = [];
+
+    if (presetKey === 'recommended') {
+        const defaults = state.catalog?.default_dataset_ids || [];
+        next = defaults.filter((id) => supportedSet.has(id));
+        if (next.length === 0) {
+            next = supported.filter((id) => !id.startsWith('secrets.') && !id.startsWith('agent.'));
+        }
+    } else if (presetKey === 'chat') {
+        next = CHAT_PRESET_IDS.filter((id) => supportedSet.has(id));
+    } else if (presetKey === 'agent') {
+        next = supported.filter((id) => id.startsWith('agent.'));
+    } else if (presetKey === 'all') {
+        next = [...supported];
+    }
+
+    if (next.length === 0) {
+        showToast('当前环境没有匹配该预设的数据集');
+        return;
+    }
+
+    state.config.datasetIds = next;
+    saveConfig();
+    renderAll();
+}
+
+function detectActivePreset(selectedSet) {
+    const supported = getSupportedDatasetIds();
+    const supportedSet = new Set(supported);
+    const sameSet = (arr) => {
+        const valid = arr.filter((id) => supportedSet.has(id));
+        return valid.length > 0 && valid.length === selectedSet.size && valid.every((id) => selectedSet.has(id));
+    };
+
+    if (sameSet(supported)) return 'all';
+    if (sameSet(state.catalog?.default_dataset_ids || [])) return 'recommended';
+    if (sameSet(CHAT_PRESET_IDS)) return 'chat';
+    if (sameSet(supported.filter((id) => id.startsWith('agent.')))) return 'agent';
+    return '';
+}
+
+function getSelectedServer() {
+    if (!state.servers.length) return null;
+    return state.servers.find((s) => s.server_device_id === state.config.selectedServerId) || state.servers[0];
 }
 
 function buildSyncOptions() {
@@ -268,6 +417,8 @@ function buildSyncOptions() {
         require_bundle_zstd: false,
     };
 }
+
+// -------------------- Server & Catalog Loading --------------------
 
 async function refreshServerAndCatalog() {
     state.tauriAvailable = Boolean(getTauriCore()?.invoke);
@@ -300,13 +451,12 @@ async function refreshServerAndCatalog() {
                 state.config.selectedServerId = state.servers[0].server_device_id;
                 saveConfig();
             }
-            state.showOnboarding = false;
             if (!state.isSyncing) {
                 state.statusTone = state.localDirtyCount > 0 ? 'pending' : 'idle';
                 state.statusText = state.localDirtyCount > 0 ? '待同步' : '已连接';
             }
         } else {
-            state.showOnboarding = true;
+            state.activeTab = 'server';
             state.statusTone = 'unconfigured';
             state.statusText = '未绑定';
         }
@@ -343,8 +493,7 @@ async function runSingleOperation(direction, server) {
         options: buildSyncOptions(),
     });
 
-    const files = Array.from(state.activePaths);
-    return { report, files };
+    return { report, files: Array.from(state.activePaths) };
 }
 
 function summarizeReport(direction, report, files, triggerLabel) {
@@ -363,7 +512,7 @@ function summarizeReport(direction, report, files, triggerLabel) {
                 trigger: triggerLabel,
                 filesTotal: summary.files_total,
                 bytesTotal: summary.bytes_total,
-                files: files.slice(0, 30),
+                files: files.slice(0, 40),
                 safetyNote: '',
             });
         }
@@ -394,12 +543,7 @@ function summarizeReport(direction, report, files, triggerLabel) {
             error: friendly,
             safetyNote,
         });
-        return {
-            ok: false,
-            error: friendly,
-            safetyNote,
-            files,
-        };
+        return { ok: false, error: friendly, safetyNote, files };
     }
 
     return { ok: true, filesTotal: 0, bytesTotal: 0, files };
@@ -443,7 +587,7 @@ async function runSync(action = 'both', triggerLabel = '手动') {
     }
     const server = getSelectedServer();
     if (!server) {
-        state.showOnboarding = true;
+        state.activeTab = 'server';
         state.panelOpen = true;
         renderAll();
         return;
@@ -534,11 +678,7 @@ function scheduleAutoPush() {
     const delayMs = Math.max(5, Number(state.config.autoPushDebounceSec || 15)) * 1000;
     state.pushDebounceTimer = setTimeout(() => {
         state.pushDebounceTimer = null;
-        if (state.isGenerating) {
-            state.pendingAutoPush = true;
-            return;
-        }
-        if (state.isSyncing) {
+        if (state.isGenerating || state.isSyncing) {
             state.pendingAutoPush = true;
             return;
         }
@@ -547,8 +687,7 @@ function scheduleAutoPush() {
 }
 
 function triggerAutoPull(reason) {
-    if (!state.config.autoSyncEnabled) return;
-    if (!getSelectedServer()) return;
+    if (!state.config.autoSyncEnabled || !getSelectedServer()) return;
     if (state.isGenerating) {
         state.pendingAutoPull = true;
         return;
@@ -563,9 +702,7 @@ function bindSillyTavernEvents() {
     const eventTypes = ctx?.eventTypes;
 
     if (eventSource && eventTypes) {
-        const onGenStart = () => {
-            state.isGenerating = true;
-        };
+        const onGenStart = () => { state.isGenerating = true; };
         const onGenEnd = () => {
             state.isGenerating = false;
             if (state.pendingAutoPull) {
@@ -630,7 +767,7 @@ async function bindTauriSyncEvents() {
     }
 }
 
-// -------------------- Pairing (Onboarding) --------------------
+// -------------------- Pairing --------------------
 
 async function handlePairSubmit(pairUri) {
     const cleaned = String(pairUri || '').trim();
@@ -649,6 +786,7 @@ async function handlePairSubmit(pairUri) {
             state.config.selectedServerId = paired.server_device_id;
             saveConfig();
         }
+        state.activeTab = 'sync';
         showToast('云端中心绑定成功！');
         await refreshServerAndCatalog();
     } catch (err) {
@@ -790,20 +928,208 @@ function renderProgressOnly() {
     `;
 }
 
-function renderOnboardingHtml() {
+// -------------------- Tab Templates --------------------
+
+function renderSyncTab(server) {
+    if (!server) {
+        return `
+            <div class="ttcs-card">
+                <div class="ttcs-section-title">尚未绑定云端中心</div>
+                <div class="ttcs-muted">先切换到「服务器」标签页粘贴 TT-Sync 邀请链接完成绑定，即可开启单一数据源同步。</div>
+                <div class="ttcs-actions">
+                    <button type="button" class="ttcs-btn ttcs-btn-primary" id="ttcs-go-server-tab">去绑定服务器</button>
+                </div>
+            </div>
+        `;
+    }
+
+    const activeCount = getEffectiveDatasetIds().length;
+    const totalCount = getSupportedDatasetIds().length;
+    const dirtyLabels = Array.from(state.localDirtyLabels);
+    const dirtyHint = state.localDirtyCount > 0
+        ? `本机自上次同步后有 ${state.localDirtyCount} 次聊天变动${dirtyLabels.length ? `（${dirtyLabels.slice(0, 3).join('、')}）` : ''}`
+        : '本机暂无未同步的新改动';
+
     return `
         <div class="ttcs-card">
-            <div class="ttcs-section-title">首次配置引导（3 步启用云端中心）</div>
+            <div class="ttcs-row">
+                <strong>${escapeHtml(server.server_device_name || 'TT-Sync')}</strong>
+                <span class="ttcs-muted">${escapeHtml(server.base_url)}</span>
+            </div>
+            <div class="ttcs-row ttcs-muted">
+                <span>上次同步：${escapeHtml(formatTime(server.last_sync_ms))}</span>
+                <span>范围：${activeCount} / ${totalCount} 项</span>
+            </div>
+            <div class="ttcs-row ttcs-muted">
+                <span>${escapeHtml(dirtyHint)}</span>
+                <span class="ttcs-tag">保留较新 · 不删档</span>
+            </div>
+        </div>
+
+        <div class="ttcs-actions">
+            <button type="button" class="ttcs-btn ttcs-btn-primary" id="ttcs-btn-both" ${state.isSyncing ? 'disabled' : ''}>
+                ${state.isSyncing ? '同步进行中...' : '立即双向对齐'}
+            </button>
+            <button type="button" class="ttcs-btn" id="ttcs-btn-pull" ${state.isSyncing ? 'disabled' : ''}>仅拉取</button>
+            <button type="button" class="ttcs-btn" id="ttcs-btn-push" ${state.isSyncing ? 'disabled' : ''}>仅上传</button>
+        </div>
+
+        <div id="ttcs-live-progress"></div>
+
+        ${state.lastError ? `
+            <div class="ttcs-card" style="border-color: rgba(255,77,79,0.4);">
+                <div class="ttcs-section-title" style="color:#ff7875;">最近一次报错</div>
+                <div class="ttcs-muted">${escapeHtml(state.lastError)}</div>
+            </div>
+        ` : ''}
+
+        <div class="ttcs-card">
+            <label class="ttcs-toggle-row">
+                <span><strong>无感自动同步</strong>（打开/切回自动拉，聊完静置自动推）</span>
+                <input type="checkbox" id="ttcs-auto-master" ${state.config.autoSyncEnabled ? 'checked' : ''} />
+            </label>
+            ${state.config.autoSyncEnabled ? `
+                <div class="ttcs-muted" style="display:flex;flex-direction:column;gap:7px;padding-top:6px;border-top:1px solid rgba(255,255,255,0.08);">
+                    <label class="ttcs-toggle-row">
+                        <span>启动时自动拉取最新</span>
+                        <input type="checkbox" id="ttcs-auto-start" ${state.config.autoPullOnStart ? 'checked' : ''} />
+                    </label>
+                    <label class="ttcs-toggle-row">
+                        <span>切回前台自动检查拉取</span>
+                        <input type="checkbox" id="ttcs-auto-focus" ${state.config.autoPullOnFocus ? 'checked' : ''} />
+                    </label>
+                    <label class="ttcs-toggle-row">
+                        <span>对话结束后静置 ${state.config.autoPushDebounceSec} 秒自动上传（生成期间暂停）</span>
+                        <input type="checkbox" id="ttcs-auto-push" ${state.config.autoPushAfterChat ? 'checked' : ''} />
+                    </label>
+                </div>
+            ` : `
+                <div class="ttcs-muted">当前为纯手动模式，建议先手动点击「立即双向对齐」跑通后再开启无感同步。</div>
+            `}
+        </div>
+    `;
+}
+
+function renderScopeTab() {
+    const groups = getGroupedDatasets();
+    const activeIds = new Set(getEffectiveDatasetIds());
+    const totalCount = getSupportedDatasetIds().length;
+    const activePreset = detectActivePreset(activeIds);
+
+    return `
+        <div class="ttcs-preset-bar">
+            <button type="button" class="ttcs-preset-pill ${activePreset === 'recommended' ? 'is-active' : ''}" data-preset="recommended">★ 推荐</button>
+            <button type="button" class="ttcs-preset-pill ${activePreset === 'chat' ? 'is-active' : ''}" data-preset="chat">聊天</button>
+            <button type="button" class="ttcs-preset-pill ${activePreset === 'agent' ? 'is-active' : ''}" data-preset="agent">Agent</button>
+            <button type="button" class="ttcs-preset-pill ${activePreset === 'all' ? 'is-active' : ''}" data-preset="all">全部</button>
+        </div>
+        <div class="ttcs-ds-summary">${activeIds.size} / ${totalCount} 个数据集已选（勾选自动保存）</div>
+
+        ${groups.map((group) => {
+            const selectedInGroup = group.items.filter((i) => activeIds.has(i.id)).length;
+            const allChecked = selectedInGroup === group.items.length;
+            return `
+                <div class="ttcs-ds-group">
+                    <div class="ttcs-ds-group-header">
+                        <span>${escapeHtml(group.title)}</span>
+                        <label class="ttcs-ds-group-right">
+                            <span>${selectedInGroup} / ${group.items.length}</span>
+                            <input type="checkbox" class="ttcs-ds-checkbox" data-group-toggle="${escapeHtml(group.id)}" ${allChecked ? 'checked' : ''} />
+                        </label>
+                    </div>
+                    <div class="ttcs-ds-list">
+                        ${group.items.map((item) => `
+                            <label class="ttcs-ds-row">
+                                <input type="checkbox" class="ttcs-ds-checkbox" data-dataset-id="${escapeHtml(item.id)}" ${activeIds.has(item.id) ? 'checked' : ''} />
+                                <span class="ttcs-ds-text">
+                                    <span class="ttcs-ds-name">${escapeHtml(item.label)}</span>
+                                    <span class="ttcs-ds-id">${escapeHtml(item.id)}</span>
+                                </span>
+                            </label>
+                        `).join('')}
+                    </div>
+                </div>
+            `;
+        }).join('')}
+    `;
+}
+
+function renderLogsTab() {
+    return `
+        <div class="ttcs-row">
+            <span class="ttcs-muted">仅记录有实际文件变动或出错的同步（最多保留 ${MAX_LOGS} 条）</span>
+            ${state.logs.length > 0 ? '<button type="button" class="ttcs-btn" id="ttcs-clear-logs" style="padding:3px 9px;font-size:11.5px;">清空</button>' : ''}
+        </div>
+        ${state.logs.length === 0 ? `
+            <div class="ttcs-card">
+                <div class="ttcs-muted">暂无同步变动记录。点击「立即双向对齐」后，如果有文件拉取或上传，这里会列出具体文件名。</div>
+            </div>
+        ` : `
+            <div class="ttcs-log-list">
+                ${state.logs.map((log, idx) => `
+                    <div class="ttcs-log-item">
+                        <div class="ttcs-log-head" data-log-toggle="${idx}">
+                            <span>${log.ok ? '✅' : '❌'} ${escapeHtml(log.direction)} · ${escapeHtml(log.trigger)} · ${log.ok ? `${log.filesTotal} 文件 (${formatBytes(log.bytesTotal)})` : escapeHtml(log.error || '失败')}</span>
+                            <span class="ttcs-muted">${escapeHtml(formatTime(log.time))}</span>
+                        </div>
+                        ${log.safetyNote ? `<div class="ttcs-muted" style="margin-top:4px;color:#5ee384;">${escapeHtml(log.safetyNote)}</div>` : ''}
+                        ${log.files && log.files.length > 0 ? `
+                            <div class="ttcs-log-files ttcs-hidden" id="ttcs-log-files-${idx}">
+                                ${log.files.map((f) => `<div>${escapeHtml(f)}</div>`).join('')}
+                            </div>
+                        ` : ''}
+                    </div>
+                `).join('')}
+            </div>
+        `}
+    `;
+}
+
+function renderServerTab(server) {
+    return `
+        ${state.servers.length > 0 ? `
+            <div class="ttcs-card">
+                <div class="ttcs-section-title">已绑定的云端服务器</div>
+                ${state.servers.length > 1 ? `
+                    <select class="ttcs-select" id="ttcs-server-select">
+                        ${state.servers.map((s) => `
+                            <option value="${escapeHtml(s.server_device_id)}" ${s.server_device_id === server?.server_device_id ? 'selected' : ''}>
+                                ${escapeHtml(s.server_device_name)} (${escapeHtml(s.base_url)})
+                            </option>
+                        `).join('')}
+                    </select>
+                ` : `
+                    <div class="ttcs-row">
+                        <strong>${escapeHtml(server.server_device_name || 'TT-Sync')}</strong>
+                        <span class="ttcs-muted">${escapeHtml(server.base_url)}</span>
+                    </div>
+                `}
+                <div class="ttcs-row ttcs-muted">
+                    <span>权限：${server.permissions?.read ? '可读' : ''}${server.permissions?.write ? ' / 可写' : ''}${server.permissions?.mirror_delete ? ' / 镜像删' : ' / 禁删'}</span>
+                    <span>上次同步：${escapeHtml(formatTime(server.last_sync_ms))}</span>
+                </div>
+            </div>
+        ` : ''}
+
+        <div class="ttcs-card">
+            <div class="ttcs-section-title">绑定新的 TT-Sync 服务器（3 步引导）</div>
             <div class="ttcs-muted">
                 <div><span class="ttcs-step-num">1</span>在服务端运行 <code>tt-sync pair open --rw</code> 获取一次性配对链接。</div>
-                <div style="margin-top:4px;"><span class="ttcs-step-num">2</span>把链接粘贴到下方完成绑定（自动开启安全策略：仅增量、优先保留较新文件）。</div>
-                <div style="margin-top:4px;"><span class="ttcs-step-num">3</span>绑定成功后点一次「立即双向对齐」确认连通，即可按需开启无感同步。</div>
+                <div style="margin-top:4px;"><span class="ttcs-step-num">2</span>将链接粘贴到下方输入框并点击绑定。</div>
+                <div style="margin-top:4px;"><span class="ttcs-step-num">3</span>回到「同步」页点击「立即双向对齐」确认连通，再按需开启无感同步。</div>
             </div>
             <input type="text" class="ttcs-input" id="ttcs-pair-input" placeholder="粘贴 tauritavern://tt-sync/pair?v=2&..." />
             <div class="ttcs-actions">
                 <button type="button" class="ttcs-btn ttcs-btn-primary" id="ttcs-pair-submit">绑定云端中心</button>
-                ${state.servers.length > 0 ? '<button type="button" class="ttcs-btn" id="ttcs-pair-cancel">返回</button>' : ''}
             </div>
+        </div>
+
+        <div class="ttcs-card">
+            <div class="ttcs-section-title">界面偏好</div>
+            <label class="ttcs-toggle-row">
+                <span>在右下角显示悬浮同步状态点</span>
+                <input type="checkbox" id="ttcs-show-pill" ${state.config.showFloatingPill ? 'checked' : ''} />
+            </label>
         </div>
     `;
 }
@@ -817,13 +1143,24 @@ function renderAll() {
 
     const server = getSelectedServer();
     const badgeClass = state.statusTone === 'error' ? 'is-err' : state.statusTone === 'idle' ? '' : 'is-warn';
-    const supportedIds = state.catalog?.supported_dataset_ids || getEffectiveDatasetIds();
-    const activeIds = new Set(getEffectiveDatasetIds());
+    const selectedCount = getEffectiveDatasetIds().length;
 
-    const dirtyLabels = Array.from(state.localDirtyLabels);
-    const dirtyHint = state.localDirtyCount > 0
-        ? `本机自上次同步后有 ${state.localDirtyCount} 次聊天变动${dirtyLabels.length ? `（${dirtyLabels.slice(0, 3).join('、')}）` : ''}`
-        : '本机暂无未同步的新改动';
+    let bodyHtml = '';
+    if (!state.tauriAvailable) {
+        bodyHtml = `
+            <div class="ttcs-card">
+                <div class="ttcs-muted">未检测到 TauriTavern 运行环境。本扩展直接调用 TT 内置同步引擎，请在 TauriTavern 桌面端或移动端中使用。</div>
+            </div>
+        `;
+    } else if (state.activeTab === 'sync') {
+        bodyHtml = renderSyncTab(server);
+    } else if (state.activeTab === 'scope') {
+        bodyHtml = renderScopeTab();
+    } else if (state.activeTab === 'logs') {
+        bodyHtml = renderLogsTab();
+    } else {
+        bodyHtml = renderServerTab(server);
+    }
 
     panelEl.innerHTML = `
         <div class="ttcs-header">
@@ -834,120 +1171,16 @@ function renderAll() {
             <button type="button" class="ttcs-close-btn" id="ttcs-close" aria-label="关闭">×</button>
         </div>
 
-        ${!state.tauriAvailable ? `
-            <div class="ttcs-card">
-                <div class="ttcs-muted">未检测到 TauriTavern 运行环境。本扩展直接调用 TT 内置同步引擎，请在 TauriTavern 桌面端或移动端中使用。</div>
-            </div>
-        ` : (state.showOnboarding || !server) ? renderOnboardingHtml() : `
-            <div class="ttcs-card">
-                <div class="ttcs-section-title">
-                    <span>云端中心</span>
-                    <button type="button" class="ttcs-btn" id="ttcs-add-server" style="padding:2px 8px;font-size:11px;">绑定新服务器</button>
-                </div>
-                ${state.servers.length > 1 ? `
-                    <select class="ttcs-select" id="ttcs-server-select">
-                        ${state.servers.map((s) => `
-                            <option value="${escapeHtml(s.server_device_id)}" ${s.server_device_id === server.server_device_id ? 'selected' : ''}>
-                                ${escapeHtml(s.server_device_name)} (${escapeHtml(s.base_url)})
-                            </option>
-                        `).join('')}
-                    </select>
-                ` : `
-                    <div class="ttcs-row">
-                        <strong>${escapeHtml(server.server_device_name || 'TT-Sync')}</strong>
-                        <span class="ttcs-muted">${escapeHtml(server.base_url)}</span>
-                    </div>
-                `}
-                <div class="ttcs-row ttcs-muted">
-                    <span>上次同步：${escapeHtml(formatTime(server.last_sync_ms))}</span>
-                    <span>策略：保留较新 · 不删档</span>
-                </div>
-                <div class="ttcs-muted">${escapeHtml(dirtyHint)}</div>
-            </div>
+        <div class="ttcs-tabs">
+            <button type="button" class="ttcs-tab-btn ${state.activeTab === 'sync' ? 'is-active' : ''}" data-tab="sync">同步</button>
+            <button type="button" class="ttcs-tab-btn ${state.activeTab === 'scope' ? 'is-active' : ''}" data-tab="scope">范围 <span class="ttcs-tab-count">${selectedCount}</span></button>
+            <button type="button" class="ttcs-tab-btn ${state.activeTab === 'logs' ? 'is-active' : ''}" data-tab="logs">记录${state.logs.length ? ` <span class="ttcs-tab-count">${state.logs.length}</span>` : ''}</button>
+            <button type="button" class="ttcs-tab-btn ${state.activeTab === 'server' ? 'is-active' : ''}" data-tab="server">服务器</button>
+        </div>
 
-            <div class="ttcs-actions">
-                <button type="button" class="ttcs-btn ttcs-btn-primary" id="ttcs-btn-both" ${state.isSyncing ? 'disabled' : ''}>
-                    ${state.isSyncing ? '同步进行中...' : '立即双向对齐'}
-                </button>
-                <button type="button" class="ttcs-btn" id="ttcs-btn-pull" ${state.isSyncing ? 'disabled' : ''}>仅拉取</button>
-                <button type="button" class="ttcs-btn" id="ttcs-btn-push" ${state.isSyncing ? 'disabled' : ''}>仅上传</button>
-            </div>
-
-            <div id="ttcs-live-progress"></div>
-
-            ${state.lastError ? `
-                <div class="ttcs-card" style="border-color: rgba(255,77,79,0.4);">
-                    <div class="ttcs-section-title" style="color:#ff7875;">最近一次报错</div>
-                    <div class="ttcs-muted">${escapeHtml(state.lastError)}</div>
-                </div>
-            ` : ''}
-
-            <div class="ttcs-card">
-                <label class="ttcs-toggle-row">
-                    <span><strong>无感自动同步</strong>（打开/切回自动拉，聊完静置自动推）</span>
-                    <input type="checkbox" id="ttcs-auto-master" ${state.config.autoSyncEnabled ? 'checked' : ''} />
-                </label>
-                ${state.config.autoSyncEnabled ? `
-                    <div class="ttcs-muted" style="display:flex;flex-direction:column;gap:6px;padding-top:4px;border-top:1px solid rgba(255,255,255,0.08);">
-                        <label class="ttcs-toggle-row">
-                            <span>启动时自动拉取最新</span>
-                            <input type="checkbox" id="ttcs-auto-start" ${state.config.autoPullOnStart ? 'checked' : ''} />
-                        </label>
-                        <label class="ttcs-toggle-row">
-                            <span>切回前台自动检查拉取</span>
-                            <input type="checkbox" id="ttcs-auto-focus" ${state.config.autoPullOnFocus ? 'checked' : ''} />
-                        </label>
-                        <label class="ttcs-toggle-row">
-                            <span>对话结束后静置 ${state.config.autoPushDebounceSec} 秒自动上传（生成期间暂停）</span>
-                            <input type="checkbox" id="ttcs-auto-push" ${state.config.autoPushAfterChat ? 'checked' : ''} />
-                        </label>
-                    </div>
-                ` : `
-                    <div class="ttcs-muted">当前为纯手动模式，建议先手动点击「立即双向对齐」跑通两次后再开启。</div>
-                `}
-            </div>
-
-            <div class="ttcs-card">
-                <div class="ttcs-section-title" id="ttcs-toggle-datasets" style="cursor:pointer;">
-                    <span>同步范围（已选 ${activeIds.size} 项）</span>
-                    <span>${state.showDatasets ? '收起 ▲' : '展开 ▼'}</span>
-                </div>
-                ${state.showDatasets ? `
-                    <div class="ttcs-dataset-grid">
-                        ${supportedIds.map((id) => `
-                            <label class="ttcs-dataset-item">
-                                <input type="checkbox" data-dataset-id="${escapeHtml(id)}" ${activeIds.has(id) ? 'checked' : ''} />
-                                <span>${escapeHtml(getDatasetLabel(id))}</span>
-                            </label>
-                        `).join('')}
-                    </div>
-                ` : ''}
-            </div>
-
-            <div class="ttcs-card">
-                <div class="ttcs-section-title">最近同步记录（最多 5 条）</div>
-                ${state.logs.length === 0 ? `
-                    <div class="ttcs-muted">暂无有文件变动的同步记录。</div>
-                ` : `
-                    <div class="ttcs-log-list">
-                        ${state.logs.map((log, idx) => `
-                            <div class="ttcs-log-item">
-                                <div class="ttcs-log-head" data-log-toggle="${idx}">
-                                    <span>${log.ok ? '✅' : '❌'} ${escapeHtml(log.direction)} · ${escapeHtml(log.trigger)} · ${log.ok ? `${log.filesTotal} 文件 (${formatBytes(log.bytesTotal)})` : escapeHtml(log.error || '失败')}</span>
-                                    <span class="ttcs-muted">${escapeHtml(formatTime(log.time))}</span>
-                                </div>
-                                ${log.safetyNote ? `<div class="ttcs-muted" style="margin-top:4px;color:#5ee384;">${escapeHtml(log.safetyNote)}</div>` : ''}
-                                ${log.files && log.files.length > 0 ? `
-                                    <div class="ttcs-log-files ttcs-hidden" id="ttcs-log-files-${idx}">
-                                        ${log.files.map((f) => `<div>${escapeHtml(f)}</div>`).join('')}
-                                    </div>
-                                ` : ''}
-                            </div>
-                        `).join('')}
-                    </div>
-                `}
-            </div>
-        `}
+        <div class="ttcs-body">
+            ${bodyHtml}
+        </div>
     `;
 
     bindPanelInteractions();
@@ -960,13 +1193,15 @@ function bindPanelInteractions() {
         renderAll();
     });
 
-    panelEl.querySelector('#ttcs-add-server')?.addEventListener('click', () => {
-        state.showOnboarding = true;
-        renderAll();
+    panelEl.querySelectorAll('[data-tab]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            state.activeTab = btn.getAttribute('data-tab') || 'sync';
+            renderAll();
+        });
     });
 
-    panelEl.querySelector('#ttcs-pair-cancel')?.addEventListener('click', () => {
-        state.showOnboarding = false;
+    panelEl.querySelector('#ttcs-go-server-tab')?.addEventListener('click', () => {
+        state.activeTab = 'server';
         renderAll();
     });
 
@@ -981,6 +1216,12 @@ function bindPanelInteractions() {
         renderAll();
     });
 
+    panelEl.querySelector('#ttcs-show-pill')?.addEventListener('change', (e) => {
+        state.config.showFloatingPill = Boolean(e.target.checked);
+        saveConfig();
+        renderPillOnly();
+    });
+
     panelEl.querySelector('#ttcs-btn-both')?.addEventListener('click', () => runSync('both', '手动'));
     panelEl.querySelector('#ttcs-btn-pull')?.addEventListener('click', () => runSync('pull', '手动'));
     panelEl.querySelector('#ttcs-btn-push')?.addEventListener('click', () => runSync('push', '手动'));
@@ -990,41 +1231,77 @@ function bindPanelInteractions() {
         saveConfig();
         renderAll();
     });
-
     panelEl.querySelector('#ttcs-auto-start')?.addEventListener('change', (e) => {
         state.config.autoPullOnStart = Boolean(e.target.checked);
         saveConfig();
     });
-
     panelEl.querySelector('#ttcs-auto-focus')?.addEventListener('change', (e) => {
         state.config.autoPullOnFocus = Boolean(e.target.checked);
         saveConfig();
     });
-
     panelEl.querySelector('#ttcs-auto-push')?.addEventListener('change', (e) => {
         state.config.autoPushAfterChat = Boolean(e.target.checked);
         saveConfig();
     });
 
-    panelEl.querySelector('#ttcs-toggle-datasets')?.addEventListener('click', () => {
-        state.showDatasets = !state.showDatasets;
-        renderAll();
+    // Preset pills
+    panelEl.querySelectorAll('[data-preset]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            applyDatasetPreset(btn.getAttribute('data-preset'));
+        });
     });
 
-    panelEl.querySelectorAll('input[data-dataset-id]').forEach((cb) => {
+    // Group select-all checkboxes
+    panelEl.querySelectorAll('[data-group-toggle]').forEach((cb) => {
         cb.addEventListener('change', () => {
-            const checked = Array.from(panelEl.querySelectorAll('input[data-dataset-id]:checked'))
-                .map((el) => el.getAttribute('data-dataset-id'))
-                .filter(Boolean);
-            if (checked.length === 0) {
+            const groupId = cb.getAttribute('data-group-toggle');
+            const groups = getGroupedDatasets();
+            const group = groups.find((g) => g.id === groupId);
+            if (!group) return;
+
+            const current = new Set(getEffectiveDatasetIds());
+            if (cb.checked) {
+                group.items.forEach((item) => current.add(item.id));
+            } else {
+                group.items.forEach((item) => current.delete(item.id));
+            }
+
+            if (current.size === 0) {
                 cb.checked = true;
-                showToast('至少需要保留一个同步范围');
+                showToast('至少需要保留一个同步数据集');
                 return;
             }
-            state.config.datasetIds = checked;
+            state.config.datasetIds = Array.from(current);
             saveConfig();
             renderAll();
         });
+    });
+
+    // Individual dataset checkboxes
+    panelEl.querySelectorAll('input[data-dataset-id]').forEach((cb) => {
+        cb.addEventListener('change', () => {
+            const id = cb.getAttribute('data-dataset-id');
+            if (!id) return;
+            const current = new Set(getEffectiveDatasetIds());
+            if (cb.checked) current.add(id);
+            else current.delete(id);
+
+            if (current.size === 0) {
+                cb.checked = true;
+                showToast('至少需要保留一个同步数据集');
+                return;
+            }
+            state.config.datasetIds = Array.from(current);
+            saveConfig();
+            renderAll();
+        });
+    });
+
+    // Logs
+    panelEl.querySelector('#ttcs-clear-logs')?.addEventListener('click', () => {
+        state.logs = [];
+        saveLogs();
+        renderAll();
     });
 
     panelEl.querySelectorAll('[data-log-toggle]').forEach((head) => {
