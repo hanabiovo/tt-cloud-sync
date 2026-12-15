@@ -484,16 +484,39 @@ async function refreshServerAndCatalog() {
 function isNativeSyncProgressElement(el) {
     if (!(el instanceof Element)) return false;
     if (el.closest('.ttcs-backdrop') || el.classList.contains('ttcs-backdrop')) return false;
+    if (el.id === 'sheld' || el.id === 'form_sheld' || el.id === 'top-bar' || el.id === 'chat') return false;
     const text = el.textContent || '';
+    if (text.length > 400) return false;
     return text.includes('TT-Sync progress')
         || (text.includes('Phase:') && text.includes('Bytes:'));
 }
 
+function findModalRoot(el) {
+    const dialog = el.closest('dialog');
+    if (dialog && !dialog.closest('.ttcs-backdrop')) return dialog;
+
+    let cur = el;
+    for (let i = 0; i < 4 && cur.parentElement && cur.parentElement !== document.body; i++) {
+        const parent = cur.parentElement;
+        if ((parent.textContent || '').length > 500) break;
+        const pos = window.getComputedStyle(parent).position;
+        if (pos === 'fixed' || parent.classList.contains('popup_outer') || parent.id === 'shadow_popup') {
+            return parent;
+        }
+        cur = parent;
+    }
+    return cur;
+}
+
 function suppressMatchingNativePopups() {
-    const candidates = document.querySelectorAll('dialog.popup, .popup, .popup_outer, #shadow_popup');
+    const candidates = document.querySelectorAll('dialog, [role="dialog"], .popup, .popup_outer, #shadow_popup, body > div');
     candidates.forEach((el) => {
         if (isNativeSyncProgressElement(el)) {
-            el.classList.add('ttcs-suppressed-popup');
+            const root = findModalRoot(el);
+            root.classList.add('ttcs-suppressed-popup');
+            if (typeof root.close === 'function' && root.open) {
+                try { root.close(); } catch { /* ignore */ }
+            }
         }
     });
 }
