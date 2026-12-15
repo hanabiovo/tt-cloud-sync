@@ -940,21 +940,23 @@ let toastTimer = null;
 
 function mountPillToAnchor() {
     if (!pillEl) return;
-    const anchor = document.getElementById('form_sheld') || document.getElementById('send_form');
-    if (anchor) {
-        const computedPos = window.getComputedStyle(anchor).position;
-        if (computedPos === 'static') {
-            anchor.style.position = 'relative';
+    const inlineHost = document.getElementById('leftSendForm')
+        || document.getElementById('rightSendForm')
+        || document.getElementById('send_form');
+    if (inlineHost) {
+        if (pillEl.parentElement !== inlineHost) {
+            if (inlineHost.id === 'rightSendForm') {
+                inlineHost.insertBefore(pillEl, inlineHost.firstChild);
+            } else {
+                inlineHost.appendChild(pillEl);
+            }
         }
-        if (pillEl.parentElement !== anchor) {
-            anchor.appendChild(pillEl);
-        }
-        pillEl.classList.add('is-anchored');
+        pillEl.classList.add('is-inline');
     } else {
         if (pillEl.parentElement !== document.body) {
             document.body.appendChild(pillEl);
         }
-        pillEl.classList.remove('is-anchored');
+        pillEl.classList.remove('is-inline');
     }
 }
 
@@ -1049,11 +1051,22 @@ function showToast(message, showReloadAction = false) {
 
 function renderPillOnly() {
     if (!pillEl) return;
+    mountPillToAnchor();
     pillEl.classList.toggle('ttcs-hidden', !state.config.showFloatingPill);
-    pillEl.innerHTML = `
-        <span class="ttcs-dot is-${escapeHtml(state.statusTone)}"></span>
-        <span>${escapeHtml(state.statusText)}</span>
-    `;
+    pillEl.title = `TT 云端同步：${state.statusText}`;
+    if (pillEl.classList.contains('is-inline')) {
+        pillEl.innerHTML = `
+            <svg class="ttcs-pill-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"></path>
+            </svg>
+            <span class="ttcs-dot is-${escapeHtml(state.statusTone)}"></span>
+        `;
+    } else {
+        pillEl.innerHTML = `
+            <span class="ttcs-dot is-${escapeHtml(state.statusTone)}"></span>
+            <span>${escapeHtml(state.statusText)}</span>
+        `;
+    }
 }
 
 function renderProgressOnly() {
@@ -1309,7 +1322,7 @@ function renderServerTab(server) {
         <div class="ttcs-card">
             <div class="ttcs-section-title">界面偏好</div>
             <label class="ttcs-toggle-row">
-                <span>在输入栏右上方显示同步状态点</span>
+                <span>在输入框底栏显示云端同步图标</span>
                 <input type="checkbox" id="ttcs-show-pill" ${state.config.showFloatingPill ? 'checked' : ''} />
             </label>
         </div>
