@@ -1,4 +1,4 @@
-// TT Cloud Sync (tt-cloud-sync) v0.9.4
+// TT Cloud Sync (tt-cloud-sync) v0.9.5
 // Single-source-of-truth cloud sync frontend extension for TauriTavern (powered by TT-Sync).
 
 const STORAGE_CONFIG_KEY = 'tt_cloud_sync_config_v1';
@@ -821,6 +821,9 @@ async function refreshServerAndCatalog() {
                 if (!getSelectedServer()) {
                     state.statusTone = 'pending';
                     state.statusText = '待选服';
+                } else if (onlyCardPending(activeIds) && autoPullScope(activeIds).length) {
+                    state.statusTone = 'pending';
+                    state.statusText = '角色卡待核对';
                 } else if (state.offlineDirtyGuard) {
                     state.statusTone = 'pending';
                     state.statusText = '待确认';
@@ -1827,7 +1830,7 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
         return;
     }
 
-    state.review = null;
+    if (action !== 'pull' || isManual) state.review = null;
     state.isSyncing = true;
     state.lastError = '';
     state.tombstoneConflictNote = '';
@@ -1960,8 +1963,12 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
                 ? '聊天同步已暂停，请检查删除冲突、未送达的删除请求或回收站接口。'
                 : `本轮拉取 ${pulledFilesTotal} / 上传 ${pushedFilesTotal} 个文件 · 待确认 · ${pendingSummary(active, pushStartSnap, pushed, verified)}`;
             if (blocked.size && !state.tombstoneConflictNote) state.tombstoneConflictNote = message;
-            state.lastSyncBanner = {ok:false, text:message, timeMs:nowMs};
-            if (isManual) showToast(message);
+            const cardOnly = !blocked.size && onlyCardPending(active) && deferred.includes('character.cards');
+            const detail = cardOnly
+                ? `拉取 ${pulledFilesTotal} / 上传 ${pushedFilesTotal} 个文件 · 角色卡保存事件未核实，暂缓角色卡拉取`
+                : message;
+            state.lastSyncBanner = {ok:false, notice:cardOnly, text:detail, timeMs:nowMs};
+            if (isManual) showToast(detail);
         }
         await refreshServerAndCatalog();
 
@@ -1993,8 +2000,8 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
                 state.retryTimer = null;
                 if (!state.config.autoSyncEnabled || state.isGenerating || state.isSyncing) return;
                 if (getSelectedServer()?.server_device_id !== expectedServerId) return;
-                if (action === 'pull' && (state.offlineDirtyGuard || hasUnpushedEdits())) return;
-                const remaining = effectiveIds.filter(id => getEffectiveDatasetIds().includes(id));
+                const enabled = effectiveIds.filter(id => getEffectiveDatasetIds().includes(id));
+                const remaining = action === 'pull' ? autoPullScope(enabled) : enabled;
                 if (remaining.length && (action !== 'push' || state.config.autoPushAfterChat)) {
                     runSync(action, triggerLabel, retryAttempt + 1, remaining);
                 }
@@ -2121,16 +2128,30 @@ function scheduleAutoPush(customLabel = '', datasetId = '') {
     }, delayMs);
 }
 
+// TT saves a character on new-chat and export too. An unverified save
+// must protect cards, but should not stall unrelated chat pulls.
+function onlyCardPending(ids) {
+    return ids.includes('character.cards') && hasUnpushedEdits(['character.cards'])
+        && !hasUnpushedEdits(ids.filter(id => id !== 'character.cards'));
+}
+
+function autoPullScope(ids) {
+    if (state.offlineDirtyGuard && !onlyCardPending(getDirtyDatasetIds())) return [];
+    if (onlyCardPending(ids)) return ids.filter(id => id !== 'character.cards');
+    return hasUnpushedEdits(ids) ? [] : ids;
+}
+
 function triggerAutoPull(reason) {
     if (!state.config.autoSyncEnabled || !getSelectedServer()) return;
     // Never silently pull over unpushed offline/dirty local edits
-    if (state.offlineDirtyGuard || hasUnpushedEdits(getEffectiveDatasetIds())) return;
+    const ids = autoPullScope(getEffectiveDatasetIds());
+    if (!ids.length) return;
     if (state.isGenerating) {
         state.pendingAutoPull = true;
         return;
     }
     if (state.isSyncing) return;
-    runSync('pull', reason);
+    runSync('pull', reason, 0, ids);
 }
 
 function bindSillyTavernEvents() {
@@ -2492,7 +2513,9 @@ function renderSyncTab(server) {
     const hasExtensionDatasets = activeIds.some((id) => id.startsWith('extensions.'));
     const isFirstTimeSync = !server.last_sync_ms;
     const pendingDirty = getPendingDirtyCount(activeIds);
-    const dirtyHint = pendingDirty > 0
+    const dirtyHint = onlyCardPending(activeIds) && autoPullScope(activeIds).some(id => CHAT_DATASETS.includes(id))
+        ? '角色卡有保存记录，尚未确认文件差异。聊天可独立同步。'
+        : pendingDirty > 0
         ? '待确认的本地事件 · ' + pendingSummary(activeIds)
         : '所选范围暂无待确认的本地事件';
 
@@ -2513,7 +2536,7 @@ function renderSyncTab(server) {
             ${reviewableIds().map(id => `<button type="button" class="ttcs-btn" data-ttcs-review="${escapeHtml(id)}">已核对一致 · ${escapeHtml(pendingSummary([id]))}</button>`).join('')}
         </div>
 
-        ${state.offlineDirtyGuard ? `
+        ${state.offlineDirtyGuard && !autoPullScope(activeIds).length ? `
             <div class="ttcs-card" style="border-color: rgba(245,166,35,0.45); background: rgba(245,166,35,0.09);">
                 <div class="ttcs-section-title" style="color:#f7bc54;">已暂停自动拉取（防离线覆盖）</div>
                 <div class="ttcs-muted">检测到断网/网络波动期间本机有未上传的改动，为避免恢复联网时被另一端自动覆盖，已暂停自动拉取。确认后点击「立即同步」或「仅上传」即可恢复。</div>
@@ -2568,7 +2591,9 @@ function renderSyncTab(server) {
 
         <div id="ttcs-live-progress"></div>
 
-        ${state.lastSyncBanner ? `
+        ${state.lastSyncBanner?.notice ? `
+            <div class="ttcs-card ttcs-muted" style="color:#f7bc54">${escapeHtml(state.lastSyncBanner.text)}</div>
+        ` : state.lastSyncBanner ? `
             <div class="ttcs-result-banner ${state.lastSyncBanner.ok ? '' : 'is-err'}">
                 <span class="ttcs-result-left">
                     <span class="ttcs-result-icon" aria-hidden="true">
