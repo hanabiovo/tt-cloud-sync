@@ -372,6 +372,26 @@
     margin-top: -2px;
 }
 
+.ttcs-result-banner {
+    border-radius: 9px;
+    padding: 9px 11px;
+    font-size: 12.5px;
+    line-height: 1.4;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: rgba(52, 199, 89, 0.14);
+    border: 1px solid rgba(52, 199, 89, 0.34);
+    color: #86efac;
+}
+
+.ttcs-result-banner.is-err {
+    background: rgba(255, 77, 79, 0.14);
+    border-color: rgba(255, 77, 79, 0.36);
+    color: #fca5a5;
+}
+
 .ttcs-ds-group {
     display: flex;
     flex-direction: column;

@@ -145,6 +145,8 @@ const state = {
     statusTone: 'unconfigured',
     statusText: '未绑定',
     lastError: '',
+    lastSyncBanner: null,
+    scopeSearch: '',
     unlistenSyncJob: null,
 };
 
@@ -599,6 +601,7 @@ async function runSync(action = 'both', triggerLabel = '手动') {
 
     state.isSyncing = true;
     state.lastError = '';
+    state.lastSyncBanner = null;
     state.statusTone = 'syncing';
     state.statusText = action === 'pull' ? '拉取中' : action === 'push' ? '上传中' : '对齐中';
     renderAll();
@@ -631,6 +634,29 @@ async function runSync(action = 'both', triggerLabel = '手动') {
 
         state.statusTone = 'idle';
         state.statusText = '已同步';
+        const nowTime = formatTime(Date.now());
+        if (action === 'pull') {
+            state.lastSyncBanner = {
+                ok: true,
+                text: pulledFilesTotal > 0 ? `拉取完成 · 已更新 ${pulledFilesTotal} 个文件` : '拉取完成 · 本地已是最新',
+                time: nowTime,
+            };
+        } else if (action === 'push') {
+            state.lastSyncBanner = {
+                ok: true,
+                text: pushedFilesTotal > 0 ? `上传完成 · 已同步 ${pushedFilesTotal} 个文件到云端` : '上传完成 · 云端已是最新',
+                time: nowTime,
+            };
+        } else {
+            const totalMoved = pulledFilesTotal + pushedFilesTotal;
+            state.lastSyncBanner = {
+                ok: true,
+                text: totalMoved > 0
+                    ? `双向对齐完成 · 拉取 ${pulledFilesTotal} / 上传 ${pushedFilesTotal} 个文件`
+                    : '双向对齐完成 · 两端已是最新状态',
+                time: nowTime,
+            };
+        }
         await refreshServerAndCatalog();
 
         if (pulledFilesTotal > 0) {
@@ -647,6 +673,11 @@ async function runSync(action = 'both', triggerLabel = '手动') {
         state.statusTone = 'error';
         state.statusText = '同步失败';
         state.lastError = msg;
+        state.lastSyncBanner = {
+            ok: false,
+            text: `同步失败 · ${msg}`,
+            time: formatTime(Date.now()),
+        };
         if (triggerLabel === '手动') {
             showToast(`同步失败：${msg}`);
         }
@@ -976,7 +1007,14 @@ function renderSyncTab(server) {
 
         <div id="ttcs-live-progress"></div>
 
-        ${state.lastError ? `
+        ${state.lastSyncBanner ? `
+            <div class="ttcs-result-banner ${state.lastSyncBanner.ok ? '' : 'is-err'}">
+                <span>${state.lastSyncBanner.ok ? '✅' : '❌'} ${escapeHtml(state.lastSyncBanner.text)}</span>
+                <span style="opacity:0.75;font-size:11px;flex-shrink:0;">${escapeHtml(state.lastSyncBanner.time)}</span>
+            </div>
+        ` : ''}
+
+        ${state.lastError && !state.lastSyncBanner ? `
             <div class="ttcs-card" style="border-color: rgba(255,77,79,0.4);">
                 <div class="ttcs-section-title" style="color:#ff7875;">最近一次报错</div>
                 <div class="ttcs-muted">${escapeHtml(state.lastError)}</div>
@@ -1015,6 +1053,20 @@ function renderScopeTab() {
     const activeIds = new Set(getEffectiveDatasetIds());
     const totalCount = getSupportedDatasetIds().length;
     const activePreset = detectActivePreset(activeIds);
+    const keyword = String(state.scopeSearch || '').trim().toLowerCase();
+
+    const filteredGroups = keyword
+        ? groups
+            .map((g) => ({
+                ...g,
+                items: g.items.filter((item) =>
+                    item.label.toLowerCase().includes(keyword)
+                    || item.id.toLowerCase().includes(keyword)
+                    || g.title.toLowerCase().includes(keyword),
+                ),
+            }))
+            .filter((g) => g.items.length > 0)
+        : groups;
 
     return `
         <div class="ttcs-preset-bar">
@@ -1023,9 +1075,12 @@ function renderScopeTab() {
             <button type="button" class="ttcs-preset-pill ${activePreset === 'agent' ? 'is-active' : ''}" data-preset="agent">Agent</button>
             <button type="button" class="ttcs-preset-pill ${activePreset === 'all' ? 'is-active' : ''}" data-preset="all">全部</button>
         </div>
+        <input type="text" class="ttcs-input" id="ttcs-scope-search" value="${escapeHtml(state.scopeSearch)}" placeholder="搜索数据集（如：密钥 / 聊天 / 预设 / agent）" />
         <div class="ttcs-ds-summary">${activeIds.size} / ${totalCount} 个数据集已选（勾选自动保存）</div>
 
-        ${groups.map((group) => {
+        ${filteredGroups.length === 0 ? `
+            <div class="ttcs-card"><div class="ttcs-muted">没有匹配“${escapeHtml(state.scopeSearch)}”的数据集。</div></div>
+        ` : filteredGroups.map((group) => {
             const selectedInGroup = group.items.filter((i) => activeIds.has(i.id)).length;
             const allChecked = selectedInGroup === group.items.length;
             return `
@@ -1134,12 +1189,17 @@ function renderServerTab(server) {
     `;
 }
 
-function renderAll() {
+function renderAll(options = {}) {
     ensureUIElements();
     renderPillOnly();
 
     backdropEl.classList.toggle('ttcs-hidden', !state.panelOpen);
     if (!state.panelOpen) return;
+
+    const prevBodyScrollTop = options.resetScroll ? 0 : (panelEl.querySelector('.ttcs-body')?.scrollTop || 0);
+    const activeEl = document.activeElement;
+    const restoreSearchFocus = activeEl?.id === 'ttcs-scope-search';
+    const searchCursor = restoreSearchFocus ? (activeEl.selectionStart ?? state.scopeSearch.length) : null;
 
     const server = getSelectedServer();
     const badgeClass = state.statusTone === 'error' ? 'is-err' : state.statusTone === 'idle' ? '' : 'is-warn';
@@ -1185,6 +1245,20 @@ function renderAll() {
 
     bindPanelInteractions();
     renderProgressOnly();
+
+    const newBody = panelEl.querySelector('.ttcs-body');
+    if (newBody && prevBodyScrollTop > 0) {
+        newBody.scrollTop = prevBodyScrollTop;
+    }
+    if (restoreSearchFocus) {
+        const searchEl = panelEl.querySelector('#ttcs-scope-search');
+        if (searchEl) {
+            searchEl.focus();
+            if (searchCursor !== null) {
+                searchEl.setSelectionRange(searchCursor, searchCursor);
+            }
+        }
+    }
 }
 
 function bindPanelInteractions() {
@@ -1196,8 +1270,13 @@ function bindPanelInteractions() {
     panelEl.querySelectorAll('[data-tab]').forEach((btn) => {
         btn.addEventListener('click', () => {
             state.activeTab = btn.getAttribute('data-tab') || 'sync';
-            renderAll();
+            renderAll({ resetScroll: true });
         });
+    });
+
+    panelEl.querySelector('#ttcs-scope-search')?.addEventListener('input', (e) => {
+        state.scopeSearch = e.target.value || '';
+        renderAll({ resetScroll: true });
     });
 
     panelEl.querySelector('#ttcs-go-server-tab')?.addEventListener('click', () => {
