@@ -1279,9 +1279,6 @@ function renderProgressOnly() {
             </div>
             ${p.current_path ? `<div class="ttcs-path-preview" title="${escapeHtml(p.current_path)}">${escapeHtml(p.current_path)}</div>` : ''}
         </div>
-        ${activeIds.has('secrets.api_keys') ? `
-            <div class="ttcs-muted" style="color:#f7bc54;font-size:11.5px;">提示：API 密钥在 TT-Sync 服务端硬盘上为明文存放，仅建议在个人独享 VPS 上勾选，请勿与他人共用同一实例的配对链接。</div>
-        ` : ''}
     `;
 }
 
@@ -1427,9 +1424,6 @@ function renderSyncTab(server) {
                 <div class="ttcs-muted">当前为纯手动模式，建议先手动点击「立即同步」跑通后再开启无感同步。</div>
             `}
         </div>
-        ${activeIds.has('secrets.api_keys') ? `
-            <div class="ttcs-muted" style="color:#f7bc54;font-size:11.5px;">提示：API 密钥在 TT-Sync 服务端硬盘上为明文存放，仅建议在个人独享 VPS 上勾选，请勿与他人共用同一实例的配对链接。</div>
-        ` : ''}
     `;
 }
 
@@ -1554,9 +1548,6 @@ function renderLogsTab() {
                 `).join('')}
             </div>
         `}
-        ${activeIds.has('secrets.api_keys') ? `
-            <div class="ttcs-muted" style="color:#f7bc54;font-size:11.5px;">提示：API 密钥在 TT-Sync 服务端硬盘上为明文存放，仅建议在个人独享 VPS 上勾选，请勿与他人共用同一实例的配对链接。</div>
-        ` : ''}
     `;
 }
 
@@ -1617,9 +1608,6 @@ function renderServerTab(server) {
                 <input type="checkbox" id="ttcs-show-pill" ${state.config.showFloatingPill ? 'checked' : ''} />
             </label>
         </div>
-        ${activeIds.has('secrets.api_keys') ? `
-            <div class="ttcs-muted" style="color:#f7bc54;font-size:11.5px;">提示：API 密钥在 TT-Sync 服务端硬盘上为明文存放，仅建议在个人独享 VPS 上勾选，请勿与他人共用同一实例的配对链接。</div>
-        ` : ''}
     `;
 }
 
