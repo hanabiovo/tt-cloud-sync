@@ -142,6 +142,8 @@ const DEFAULT_CONFIG = {
     datasetIds: null,
     datasetPolicyVersion: 1,
     showFloatingPill: true,
+    historyApiUrl: '',
+    historyApiToken: '',
 };
 
 const state = {
@@ -160,6 +162,12 @@ const state = {
     offlineDirtyGuard: false,
     activeSpecialPanel: '', // '' | 'mirror' | 'rollback'
     confirmUnpairServerId: '',
+    historyLoading: false,
+    historyError: '',
+    historyCommits: [],
+    expandedCommits: new Set(),
+    confirmRestoreKey: '', // `${hash}::${path}`
+    restoringKey: '',
     lastFocusPullAt: 0,
     pushDebounceTimer: null,
     activeDirection: null,
@@ -818,6 +826,89 @@ async function handleRemoveServer(serverId) {
     }
 }
 
+// -------------------- Cloud History Rollback API --------------------
+
+function getHistoryApiBase() {
+    return String(state.config.historyApiUrl || '').trim().replace(/\/+$/, '');
+}
+
+function isHistoryApiConfigured() {
+    return Boolean(getHistoryApiBase() && String(state.config.historyApiToken || '').trim());
+}
+
+function formatHistoryFileName(relPath) {
+    const clean = String(relPath || '');
+    const parts = clean.split('/');
+    const file = parts[parts.length - 1] || clean;
+    if (clean.startsWith('default-user/worlds/')) return `世界书 · ${file}`;
+    if (clean.startsWith('default-user/chats/')) return `聊天 · ${parts[2] || ''} / ${file}`;
+    if (clean.startsWith('default-user/group chats/')) return `群聊 · ${file}`;
+    if (clean.startsWith('default-user/OpenAI Settings/')) return `预设 · ${file}`;
+    if (clean.startsWith('default-user/QuickReplies/')) return `快速回复 · ${file}`;
+    if (clean.startsWith('default-user/settings')) return `设置 · ${file}`;
+    return file;
+}
+
+async function fetchCloudHistory() {
+    if (!isHistoryApiConfigured()) return;
+    state.historyLoading = true;
+    state.historyError = '';
+    renderAll();
+
+    try {
+        const res = await fetch(`${getHistoryApiBase()}/history?limit=15`, {
+            method: 'GET',
+            headers: {
+                Authorization: `Bearer ${state.config.historyApiToken.trim()}`,
+            },
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+            throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        state.historyCommits = Array.isArray(data.commits) ? data.commits : [];
+        if (state.historyCommits.length > 0 && state.expandedCommits.size === 0) {
+            state.expandedCommits.add(state.historyCommits[0].hash);
+        }
+    } catch (err) {
+        state.historyError = String(err?.message || err);
+    } finally {
+        state.historyLoading = false;
+        renderAll();
+    }
+}
+
+async function restoreCloudHistoryFile(commitHash, relPath) {
+    if (!isHistoryApiConfigured()) return;
+    const key = `${commitHash}::${relPath}`;
+    state.restoringKey = key;
+    state.confirmRestoreKey = '';
+    renderAll();
+
+    try {
+        const res = await fetch(`${getHistoryApiBase()}/restore`, {
+            method: 'POST',
+            headers: {
+                Authorization: `Bearer ${state.config.historyApiToken.trim()}`,
+                'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ commit: commitHash, path: relPath }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+            throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        showToast('云端已还原该文件，正在拉回本机...');
+        state.restoringKey = '';
+        await runSync('pull', '手动');
+        await fetchCloudHistory();
+    } catch (err) {
+        state.restoringKey = '';
+        showToast(`还原失败：${err?.message || err}`);
+        renderAll();
+    }
+}
+
 async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 0) {
     const isManual = triggerLabel === '手动';
     if (!state.tauriAvailable) {
@@ -1472,25 +1563,95 @@ function renderSyncTab(server) {
                 `;
             })() : ''}
 
-            ${state.activeSpecialPanel === 'rollback' ? `
-                <div class="ttcs-card" style="margin-top:2px;border-color: rgba(96,165,250,0.35); background: rgba(59,130,246,0.06);">
-                    <div class="ttcs-section-title" style="color:#bfdbfe;">
-                        <span>云端历史版本回退</span>
-                        <button type="button" class="ttcs-btn" id="ttcs-special-close" style="padding:2px 8px;font-size:11px;">收起</button>
+            ${state.activeSpecialPanel === 'rollback' ? (() => {
+                if (!isHistoryApiConfigured()) {
+                    return `
+                        <div class="ttcs-card" style="margin-top:2px;border-color: rgba(96,165,250,0.35); background: rgba(59,130,246,0.06);">
+                            <div class="ttcs-section-title" style="color:#bfdbfe;">
+                                <span>云端历史版本回退</span>
+                                <button type="button" class="ttcs-btn" id="ttcs-special-close" style="padding:2px 8px;font-size:11px;">收起</button>
+                            </div>
+                            <div class="ttcs-muted">
+                                配置服务端「历史回退接口」后，可直接在此浏览云端历史版本并一键回退单个文件。
+                            </div>
+                            <div class="ttcs-actions">
+                                <button type="button" class="ttcs-btn ttcs-btn-primary" id="ttcs-go-history-cfg">去「服务器」页配置回退接口</button>
+                            </div>
+                            <div class="ttcs-muted" style="font-size:11px;margin-top:2px;">未配置接口时，也可在服务器命令行还原：</div>
+                            <div class="ttcs-cmd-box">git --git-dir=~/tt-sync-history.git log -n 10 --stat --oneline</div>
+                            <div class="ttcs-actions">
+                                <button type="button" class="ttcs-btn" id="ttcs-copy-log-cmd" style="font-size:11.5px;">复制查看历史命令</button>
+                                <button type="button" class="ttcs-btn" id="ttcs-copy-restore-cmd" style="font-size:11.5px;">复制还原命令模板</button>
+                            </div>
+                        </div>
+                    `;
+                }
+
+                return `
+                    <div class="ttcs-card" style="margin-top:2px;border-color: rgba(96,165,250,0.35); background: rgba(59,130,246,0.06);">
+                        <div class="ttcs-section-title" style="color:#bfdbfe;">
+                            <span>云端历史版本（点击展开文件）</span>
+                            <span style="display:inline-flex;gap:6px;">
+                                <button type="button" class="ttcs-btn" id="ttcs-hist-refresh" style="padding:2px 8px;font-size:11px;" ${state.historyLoading ? 'disabled' : ''}>${state.historyLoading ? '加载中...' : '刷新'}</button>
+                                <button type="button" class="ttcs-btn" id="ttcs-special-close" style="padding:2px 8px;font-size:11px;">收起</button>
+                            </span>
+                        </div>
+                        ${state.historyError ? `
+                            <div class="ttcs-muted" style="color:#fca5a5;">读取历史失败：${escapeHtml(state.historyError)}</div>
+                        ` : state.historyLoading && state.historyCommits.length === 0 ? `
+                            <div class="ttcs-muted">正在读取云端历史版本...</div>
+                        ` : state.historyCommits.length === 0 ? `
+                            <div class="ttcs-muted">暂无历史版本记录。</div>
+                        ` : `
+                            <div class="ttcs-hist-list">
+                                ${state.historyCommits.map((c) => {
+                                    const expanded = state.expandedCommits.has(c.hash);
+                                    const shownFiles = (c.files || []).slice(0, 25);
+                                    return `
+                                        <div class="ttcs-hist-item">
+                                            <div class="ttcs-hist-head" data-hist-toggle="${escapeHtml(c.hash)}">
+                                                <span>
+                                                    <span style="opacity:0.7;margin-right:4px;">${expanded ? '▾' : '▸'}</span>
+                                                    <strong title="${escapeHtml(formatTime(c.timestampMs))}">${escapeHtml(formatRelativeTime(c.timestampMs))}</strong>
+                                                    <span class="ttcs-muted" style="margin-left:6px;">${c.files?.length || 0} 个文件</span>
+                                                </span>
+                                                <span class="ttcs-muted" style="font-family:monospace;font-size:11px;">${escapeHtml(c.shortHash)}</span>
+                                            </div>
+                                            ${expanded ? `
+                                                <div class="ttcs-hist-files">
+                                                    ${shownFiles.length === 0 ? '<div class="ttcs-muted">无文本文件变动</div>' : shownFiles.map((f) => {
+                                                        const key = `${c.hash}::${f.path}`;
+                                                        const isConfirm = state.confirmRestoreKey === key;
+                                                        const isRestoring = state.restoringKey === key;
+                                                        const statusLabel = f.status === 'A' ? '新增' : f.status === 'D' ? '删除' : '修改';
+                                                        return `
+                                                            <div class="ttcs-hist-file-row">
+                                                                <span class="ttcs-hist-file-info" title="${escapeHtml(f.path)}">
+                                                                    <span class="ttcs-hist-status is-${escapeHtml(f.status)}">${statusLabel}</span>
+                                                                    <span class="ttcs-hist-file-name">${escapeHtml(formatHistoryFileName(f.path))}</span>
+                                                                </span>
+                                                                ${isConfirm ? `
+                                                                    <span style="display:inline-flex;gap:4px;flex-shrink:0;">
+                                                                        <button type="button" class="ttcs-btn" data-restore-cancel="1" style="padding:2px 6px;font-size:10.5px;">取消</button>
+                                                                        <button type="button" class="ttcs-btn" data-restore-do="${escapeHtml(key)}" style="padding:2px 7px;font-size:10.5px;border-color:rgba(96,165,250,0.6);color:#bfdbfe;">确认回退</button>
+                                                                    </span>
+                                                                ` : `
+                                                                    <button type="button" class="ttcs-btn" data-restore-ask="${escapeHtml(key)}" style="padding:2px 7px;font-size:10.5px;flex-shrink:0;" ${isRestoring || state.isSyncing ? 'disabled' : ''}>${isRestoring ? '回退中...' : '回退'}</button>
+                                                                `}
+                                                            </div>
+                                                        `;
+                                                    }).join('')}
+                                                    ${(c.files?.length || 0) > 25 ? `<div class="ttcs-muted" style="font-size:10.5px;">仅展示前 25 个文件（共 ${c.files.length} 个）</div>` : ''}
+                                                </div>
+                                            ` : ''}
+                                        </div>
+                                    `;
+                                }).join('')}
+                            </div>
+                        `}
                     </div>
-                    <div class="ttcs-muted">
-                        历史版本保存在服务端的外置版本库（<code>~/tt-sync-history.git</code>）中，每次上传会自动留痕。在服务器还原单个文件后，回到这里点一次「仅拉取」即可同步回本机。
-                    </div>
-                    <div class="ttcs-muted" style="font-size:11.5px;">1. 查看最近上传历史：</div>
-                    <div class="ttcs-cmd-box">git --git-dir=~/tt-sync-history.git log -n 10 --stat --oneline</div>
-                    <div class="ttcs-muted" style="font-size:11.5px;">2. 还原指定历史版本的单个文件：</div>
-                    <div class="ttcs-cmd-box">git --git-dir=~/tt-sync-history.git --work-tree=~/tt-sync/data checkout &lt;提交号&gt; -- "&lt;文件路径&gt;" &amp;&amp; touch ~/tt-sync/data/"&lt;文件路径&gt;"</div>
-                    <div class="ttcs-actions">
-                        <button type="button" class="ttcs-btn" id="ttcs-copy-log-cmd" style="font-size:11.5px;">复制查看历史命令</button>
-                        <button type="button" class="ttcs-btn" id="ttcs-copy-restore-cmd" style="font-size:11.5px;">复制还原命令模板</button>
-                    </div>
-                </div>
-            ` : ''}
+                `;
+            })() : ''}
         </div>
     `;
 }
@@ -1670,6 +1831,16 @@ function renderServerTab(server) {
         </div>
 
         <div class="ttcs-card">
+            <div class="ttcs-section-title">云端历史回退接口（可选）</div>
+            <div class="ttcs-muted">配置后可在「同步 → 特殊操作 → 备份与回退」中直接浏览云端版本并一键回退单个文件。</div>
+            <input type="text" class="ttcs-input" id="ttcs-hist-url" value="${escapeHtml(state.config.historyApiUrl)}" placeholder="接口地址，如 https://trip.hanabi-ovo.top/_tt-sync-history" />
+            <input type="password" class="ttcs-input" id="ttcs-hist-token" value="${escapeHtml(state.config.historyApiToken)}" placeholder="访问令牌 (Bearer Token)" />
+            <div class="ttcs-actions">
+                <button type="button" class="ttcs-btn ttcs-btn-primary" id="ttcs-hist-save">保存并测试连接</button>
+            </div>
+        </div>
+
+        <div class="ttcs-card">
             <div class="ttcs-section-title">界面偏好</div>
             <label class="ttcs-toggle-row">
                 <span>在输入框底栏显示云端同步图标</span>
@@ -1799,8 +1970,65 @@ function bindPanelInteractions() {
         renderAll();
     });
     panelEl.querySelector('#ttcs-btn-rollback-toggle')?.addEventListener('click', () => {
-        state.activeSpecialPanel = state.activeSpecialPanel === 'rollback' ? '' : 'rollback';
+        const opening = state.activeSpecialPanel !== 'rollback';
+        state.activeSpecialPanel = opening ? 'rollback' : '';
         renderAll();
+        if (opening && isHistoryApiConfigured()) {
+            fetchCloudHistory();
+        }
+    });
+    panelEl.querySelector('#ttcs-go-history-cfg')?.addEventListener('click', () => {
+        state.activeTab = 'server';
+        renderAll({ resetScroll: true });
+    });
+    panelEl.querySelector('#ttcs-hist-refresh')?.addEventListener('click', () => fetchCloudHistory());
+    panelEl.querySelectorAll('[data-hist-toggle]').forEach((el) => {
+        el.addEventListener('click', () => {
+            const hash = el.getAttribute('data-hist-toggle');
+            if (!hash) return;
+            if (state.expandedCommits.has(hash)) state.expandedCommits.delete(hash);
+            else state.expandedCommits.add(hash);
+            renderAll();
+        });
+    });
+    panelEl.querySelectorAll('[data-restore-ask]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            state.confirmRestoreKey = btn.getAttribute('data-restore-ask') || '';
+            renderAll();
+        });
+    });
+    panelEl.querySelectorAll('[data-restore-cancel]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            state.confirmRestoreKey = '';
+            renderAll();
+        });
+    });
+    panelEl.querySelectorAll('[data-restore-do]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const key = btn.getAttribute('data-restore-do') || '';
+            const sep = key.indexOf('::');
+            if (sep > 0) {
+                restoreCloudHistoryFile(key.slice(0, sep), key.slice(sep + 2));
+            }
+        });
+    });
+    panelEl.querySelector('#ttcs-hist-save')?.addEventListener('click', async () => {
+        const url = (panelEl.querySelector('#ttcs-hist-url')?.value || '').trim().replace(/\/+$/, '');
+        const token = (panelEl.querySelector('#ttcs-hist-token')?.value || '').trim();
+        state.config.historyApiUrl = url;
+        state.config.historyApiToken = token;
+        saveConfig();
+        if (!url || !token) {
+            showToast('已清空回退接口配置');
+            renderAll();
+            return;
+        }
+        await fetchCloudHistory();
+        if (state.historyError) {
+            showToast(`连接失败：${state.historyError}`);
+        } else {
+            showToast(`连接成功，已读取到 ${state.historyCommits.length} 条云端历史版本`);
+        }
     });
     panelEl.querySelector('#ttcs-special-close')?.addEventListener('click', () => {
         state.activeSpecialPanel = '';
