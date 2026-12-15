@@ -1,9 +1,11 @@
-// TT Cloud Sync (tt-cloud-sync) v0.8.0
+// TT Cloud Sync (tt-cloud-sync) v0.9.0
 // Single-source-of-truth cloud sync frontend extension for TauriTavern (powered by TT-Sync).
 
 const STORAGE_CONFIG_KEY = 'tt_cloud_sync_config_v1';
 const STORAGE_LOGS_KEY = 'tt_cloud_sync_logs_v1';
 const STORAGE_DIRTY_KEY = 'tt_cloud_sync_dirty_v1';
+const STORAGE_TOMBSTONE_KEY = 'tt_cloud_sync_tombstones_v1';
+const STORAGE_DEVICE_KEY = 'tt_cloud_sync_device_v1';
 const MAX_LOGS = 10;
 const FOCUS_PULL_COOLDOWN_MS = 20_000;
 const FOCUS_NETWORK_WAKE_DELAY_MS = 1_800;
@@ -148,29 +150,43 @@ const DEFAULT_CONFIG = {
 };
 
 const initialDirty = loadDirtyState();
+const initialTombstones = loadTombstoneState();
+const localDevice = loadOrCreateDeviceIdentity();
 
 const state = {
     config: loadConfig(),
     logs: loadLogs(),
+    deviceId: localDevice.deviceId,
+    deviceName: localDevice.deviceName,
     tauriAvailable: false,
     servers: [],
     catalog: null,
     activeTab: 'sync', // sync | scope | logs | server
     isSyncing: false,
     isGenerating: false,
+    isApplyingRemoteDelete: false,
     pendingAutoPush: false,
     pendingAutoPull: false,
     localEditSeq: initialDirty.localEditSeq,
     uploadedEditSeq: initialDirty.uploadedEditSeq,
     localDirtyLabels: new Set(initialDirty.localDirtyLabels),
     offlineDirtyGuard: initialDirty.offlineDirtyGuard,
+    pendingDeletes: initialTombstones.pendingDeletes,
+    appliedTombstoneIds: new Set(initialTombstones.appliedTombstoneIds),
+    lastTombstoneSyncMs: initialTombstones.lastTombstoneSyncMs,
     activeSpecialPanel: '', // '' | 'mirror' | 'rollback'
+    rollbackSubTab: 'trash', // 'trash' | 'history'
     mirrorScopeMode: 'chat', // 'chat' | 'selected'
     confirmMirrorDirection: '', // '' | 'push' | 'pull'
     confirmUnpairServerId: '',
     historyLoading: false,
     historyError: '',
     historyCommits: [],
+    trashLoading: false,
+    trashError: '',
+    trashItems: [],
+    confirmTrashRestoreId: '',
+    restoringTrashId: '',
     expandedCommits: new Set(),
     confirmRestoreKey: '', // `${hash}::${path}`
     restoringKey: '',
@@ -321,6 +337,82 @@ function getPendingDirtyCount() {
 
 function hasUnpushedEdits() {
     return state.localEditSeq > state.uploadedEditSeq;
+}
+
+function detectDeviceName() {
+    const ua = navigator.userAgent || '';
+    if (/Android/i.test(ua)) return 'Android 手机';
+    if (/iPhone|iPad|iPod/i.test(ua)) return 'iOS 设备';
+    if (/Windows/i.test(ua)) return 'Windows 桌面';
+    if (/Macintosh|Mac OS/i.test(ua)) return 'Mac 桌面';
+    return 'TauriTavern 设备';
+}
+
+function loadOrCreateDeviceIdentity() {
+    try {
+        const raw = localStorage.getItem(STORAGE_DEVICE_KEY);
+        if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed?.deviceId) {
+                return {
+                    deviceId: String(parsed.deviceId),
+                    deviceName: String(parsed.deviceName || detectDeviceName()),
+                };
+            }
+        }
+    } catch {
+        // ignore
+    }
+    const created = {
+        deviceId: `dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+        deviceName: detectDeviceName(),
+    };
+    try {
+        localStorage.setItem(STORAGE_DEVICE_KEY, JSON.stringify(created));
+    } catch {
+        // ignore
+    }
+    return created;
+}
+
+function loadTombstoneState() {
+    try {
+        const raw = localStorage.getItem(STORAGE_TOMBSTONE_KEY);
+        if (!raw) return { pendingDeletes: [], appliedTombstoneIds: [], lastTombstoneSyncMs: 0 };
+        const p = JSON.parse(raw);
+        return {
+            pendingDeletes: Array.isArray(p.pendingDeletes) ? p.pendingDeletes : [],
+            appliedTombstoneIds: Array.isArray(p.appliedTombstoneIds) ? p.appliedTombstoneIds.slice(-300) : [],
+            lastTombstoneSyncMs: Number(p.lastTombstoneSyncMs || 0),
+        };
+    } catch {
+        return { pendingDeletes: [], appliedTombstoneIds: [], lastTombstoneSyncMs: 0 };
+    }
+}
+
+function saveTombstoneState() {
+    try {
+        localStorage.setItem(STORAGE_TOMBSTONE_KEY, JSON.stringify({
+            pendingDeletes: state.pendingDeletes.slice(-100),
+            appliedTombstoneIds: Array.from(state.appliedTombstoneIds).slice(-300),
+            lastTombstoneSyncMs: state.lastTombstoneSyncMs,
+        }));
+    } catch {
+        // ignore
+    }
+}
+
+function getCurrentCharacterDir() {
+    const ctx = getSTContext();
+    if (!ctx) return '';
+    try {
+        const ch = ctx.characters?.[ctx.characterId];
+        if (!ch) return '';
+        if (ch.avatar) return String(ch.avatar).replace(/\.[^/.]+$/, '');
+        return String(ch.name || '').trim();
+    } catch {
+        return '';
+    }
 }
 
 function saveConfig() {
@@ -1029,6 +1121,173 @@ async function restoreCloudHistoryFile(commitHash, relPath) {
     }
 }
 
+// -------------------- Tombstone Delete Sync & Cloud Trash --------------------
+
+function enqueueLocalDelete(entry) {
+    if (!entry?.fileName) return;
+    const key = `${entry.type}::${entry.characterDir || ''}::${entry.fileName}`;
+    if (state.pendingDeletes.some((d) => `${d.type}::${d.characterDir || ''}::${d.fileName}` === key)) {
+        return;
+    }
+    state.pendingDeletes.push({
+        type: entry.type,
+        characterDir: entry.characterDir || '',
+        fileName: entry.fileName,
+        deletedAtMs: Date.now(),
+    });
+    saveTombstoneState();
+
+    if (isHistoryApiConfigured()) {
+        flushPendingDeletes().catch(() => {});
+    }
+}
+
+async function flushPendingDeletes() {
+    if (!isHistoryApiConfigured() || state.pendingDeletes.length === 0) return 0;
+    let flushed = 0;
+    const remaining = [];
+    for (const item of state.pendingDeletes) {
+        try {
+            const res = await fetch(`${getHistoryApiBase()}/trash`, {
+                method: 'POST',
+                headers: {
+                    Authorization: `Bearer ${state.config.historyApiToken.trim()}`,
+                    'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                    type: item.type,
+                    characterDir: item.characterDir,
+                    fileName: item.fileName,
+                    deviceId: state.deviceId,
+                    deviceName: state.deviceName,
+                }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (res.ok && data.ok) {
+                if (data.record?.id) state.appliedTombstoneIds.add(data.record.id);
+                flushed += 1;
+            } else {
+                remaining.push(item);
+            }
+        } catch {
+            remaining.push(item);
+        }
+    }
+    state.pendingDeletes = remaining;
+    saveTombstoneState();
+    return flushed;
+}
+
+async function syncRemoteTombstones() {
+    if (!isHistoryApiConfigured()) return 0;
+    // Never delete local files if this device has unpushed offline edits
+    if (state.offlineDirtyGuard || hasUnpushedEdits()) return 0;
+
+    let applied = 0;
+    try {
+        const res = await fetch(`${getHistoryApiBase()}/changes?since=${state.lastTombstoneSyncMs}`, {
+            method: 'GET',
+            headers: {
+                Authorization: `Bearer ${state.config.historyApiToken.trim()}`,
+            },
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !Array.isArray(data.changes)) return 0;
+
+        let maxTs = state.lastTombstoneSyncMs;
+        for (const t of data.changes) {
+            const ts = Number(t.updatedAtMs || t.deletedAtMs || 0);
+            if (ts > maxTs) maxTs = ts;
+            if (t.status !== 'deleted') continue;
+            if (t.deviceId === state.deviceId) {
+                state.appliedTombstoneIds.add(t.id);
+                continue;
+            }
+            if (state.appliedTombstoneIds.has(t.id)) continue;
+
+            state.isApplyingRemoteDelete = true;
+            try {
+                if (t.type === 'chat' && t.characterDir && t.fileName) {
+                    await tauriInvoke('delete_chat', {
+                        character_name: t.characterDir,
+                        file_name: t.fileName,
+                    }).catch(() => {});
+                    applied += 1;
+                } else if (t.type === 'group_chat' && t.fileName) {
+                    await tauriInvoke('delete_group_chat', {
+                        dto: { id: t.fileName },
+                    }).catch(() => {});
+                    applied += 1;
+                }
+                state.appliedTombstoneIds.add(t.id);
+            } finally {
+                state.isApplyingRemoteDelete = false;
+            }
+        }
+
+        if (maxTs > state.lastTombstoneSyncMs) {
+            state.lastTombstoneSyncMs = maxTs;
+        }
+        saveTombstoneState();
+    } catch (err) {
+        console.warn('[tt-cloud-sync] syncRemoteTombstones failed:', err);
+    }
+    return applied;
+}
+
+async function fetchCloudTrash() {
+    if (!isHistoryApiConfigured()) return;
+    state.trashLoading = true;
+    state.trashError = '';
+    renderAll();
+
+    try {
+        const res = await fetch(`${getHistoryApiBase()}/trash`, {
+            method: 'GET',
+            headers: {
+                Authorization: `Bearer ${state.config.historyApiToken.trim()}`,
+            },
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        state.trashItems = Array.isArray(data.items) ? data.items : [];
+    } catch (err) {
+        state.trashError = String(err?.message || err);
+    } finally {
+        state.trashLoading = false;
+        renderAll();
+    }
+}
+
+async function restoreFromCloudTrash(trashId, relPath) {
+    if (!isHistoryApiConfigured()) return;
+    state.restoringTrashId = trashId;
+    state.confirmTrashRestoreId = '';
+    renderAll();
+
+    try {
+        const res = await fetch(`${getHistoryApiBase()}/trash/restore`, {
+            method: 'POST',
+            headers: {
+                Authorization: `Bearer ${state.config.historyApiToken.trim()}`,
+                'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ id: trashId }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        showToast('已从云端回收站恢复，正在拉回本机...');
+        state.restoringTrashId = '';
+        const inferredDataset = inferDatasetIdFromPath(relPath);
+        await runSync('pull', '手动', 0, inferredDataset ? [inferredDataset] : null);
+        await fetchCloudTrash();
+    } catch (err) {
+        state.restoringTrashId = '';
+        showToast(`恢复失败：${err?.message || err}`);
+        renderAll();
+    }
+}
+
 async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 0, overrideDatasetIds = null) {
     const isManual = triggerLabel === '手动';
     if (!state.tauriAvailable) {
@@ -1078,6 +1337,14 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
         let pulledFilesTotal = 0;
         let pulledPaths = [];
         let pushedFilesTotal = 0;
+
+        // Propagate explicit chat deletions before running TT-Sync pull/push so deleted chats never resurrect
+        if (isHistoryApiConfigured()) {
+            await flushPendingDeletes();
+            if (action === 'pull' || action === 'both') {
+                await syncRemoteTombstones();
+            }
+        }
 
         if (action === 'pull' || action === 'both') {
             const { report, files } = await runSingleOperation('pull', server, 'Incremental', effectiveIds);
@@ -1309,6 +1576,25 @@ function bindSillyTavernEvents() {
         }
         if (eventTypes.SETTINGS_UPDATED) {
             eventSource.on(eventTypes.SETTINGS_UPDATED, () => scheduleAutoPush('设置'));
+        }
+        if (eventTypes.CHAT_DELETED) {
+            eventSource.on(eventTypes.CHAT_DELETED, (fileName) => {
+                if (state.isApplyingRemoteDelete) return;
+                const cleanFile = String(fileName || '').replace(/\.jsonl$/i, '').trim();
+                const characterDir = getCurrentCharacterDir();
+                if (cleanFile && characterDir) {
+                    enqueueLocalDelete({ type: 'chat', characterDir, fileName: cleanFile });
+                }
+            });
+        }
+        if (eventTypes.GROUP_CHAT_DELETED) {
+            eventSource.on(eventTypes.GROUP_CHAT_DELETED, (chatId) => {
+                if (state.isApplyingRemoteDelete) return;
+                const cleanId = String(chatId || '').replace(/\.jsonl$/i, '').trim();
+                if (cleanId) {
+                    enqueueLocalDelete({ type: 'group_chat', characterDir: '', fileName: cleanId });
+                }
+            });
         }
     }
 
@@ -1792,67 +2078,113 @@ function renderSyncTab(server) {
                     `;
                 }
 
+                const isTrashTab = state.rollbackSubTab === 'trash';
+                const isBusy = isTrashTab ? state.trashLoading : state.historyLoading;
+
                 return `
                     <div class="ttcs-card" style="margin-top:2px;border-color: rgba(96,165,250,0.35); background: rgba(59,130,246,0.06);">
                         <div class="ttcs-section-title" style="color:#bfdbfe;">
-                            <span>云端历史版本（点击展开文件）</span>
+                            <span class="ttcs-preset-bar">
+                                <button type="button" class="ttcs-preset-pill ${isTrashTab ? 'is-active' : ''}" data-rollback-sub="trash">云端回收站${state.trashItems.length ? ` (${state.trashItems.length})` : ''}</button>
+                                <button type="button" class="ttcs-preset-pill ${!isTrashTab ? 'is-active' : ''}" data-rollback-sub="history">历史版本</button>
+                            </span>
                             <span style="display:inline-flex;gap:6px;">
-                                <button type="button" class="ttcs-btn" id="ttcs-hist-refresh" style="padding:2px 8px;font-size:11px;" ${state.historyLoading ? 'disabled' : ''}>${state.historyLoading ? '加载中...' : '刷新'}</button>
+                                <button type="button" class="ttcs-btn" id="ttcs-hist-refresh" style="padding:2px 8px;font-size:11px;" ${isBusy ? 'disabled' : ''}>${isBusy ? '加载中...' : '刷新'}</button>
                                 <button type="button" class="ttcs-btn" id="ttcs-special-close" style="padding:2px 8px;font-size:11px;">收起</button>
                             </span>
                         </div>
-                        ${state.historyError ? `
-                            <div class="ttcs-muted" style="color:#fca5a5;">读取历史失败：${escapeHtml(state.historyError)}</div>
-                        ` : state.historyLoading && state.historyCommits.length === 0 ? `
-                            <div class="ttcs-muted">正在读取云端历史版本...</div>
-                        ` : state.historyCommits.length === 0 ? `
-                            <div class="ttcs-muted">暂无历史版本记录。</div>
-                        ` : `
-                            <div class="ttcs-hist-list">
-                                ${state.historyCommits.map((c) => {
-                                    const expanded = state.expandedCommits.has(c.hash);
-                                    const shownFiles = (c.files || []).slice(0, 25);
-                                    return `
-                                        <div class="ttcs-hist-item">
-                                            <div class="ttcs-hist-head" data-hist-toggle="${escapeHtml(c.hash)}">
-                                                <span>
-                                                    <span style="opacity:0.7;margin-right:4px;">${expanded ? '▾' : '▸'}</span>
-                                                    <strong title="${escapeHtml(formatTime(c.timestampMs))}">${escapeHtml(formatRelativeTime(c.timestampMs))}</strong>
-                                                    <span class="ttcs-muted" style="margin-left:6px;">${c.files?.length || 0} 个文件</span>
-                                                </span>
-                                                <span class="ttcs-muted" style="font-family:monospace;font-size:11px;">${escapeHtml(c.shortHash)}</span>
-                                            </div>
-                                            ${expanded ? `
-                                                <div class="ttcs-hist-files">
-                                                    ${shownFiles.length === 0 ? '<div class="ttcs-muted">无文本文件变动</div>' : shownFiles.map((f) => {
-                                                        const key = `${c.hash}::${f.path}`;
-                                                        const isConfirm = state.confirmRestoreKey === key;
-                                                        const isRestoring = state.restoringKey === key;
-                                                        const statusLabel = f.status === 'A' ? '新增' : f.status === 'D' ? '删除' : '修改';
-                                                        return `
-                                                            <div class="ttcs-hist-file-row">
-                                                                <span class="ttcs-hist-file-info" title="${escapeHtml(f.path)}">
-                                                                    <span class="ttcs-hist-status is-${escapeHtml(f.status)}">${statusLabel}</span>
-                                                                    <span class="ttcs-hist-file-name">${escapeHtml(formatHistoryFileName(f.path))}</span>
-                                                                </span>
-                                                                ${isConfirm ? `
-                                                                    <span style="display:inline-flex;gap:4px;flex-shrink:0;">
-                                                                        <button type="button" class="ttcs-btn" data-restore-cancel="1" style="padding:2px 6px;font-size:10.5px;">取消</button>
-                                                                        <button type="button" class="ttcs-btn" data-restore-do="${escapeHtml(key)}" style="padding:2px 7px;font-size:10.5px;border-color:rgba(96,165,250,0.6);color:#bfdbfe;">确认回退</button>
-                                                                    </span>
-                                                                ` : `
-                                                                    <button type="button" class="ttcs-btn" data-restore-ask="${escapeHtml(key)}" style="padding:2px 7px;font-size:10.5px;flex-shrink:0;" ${isRestoring || state.isSyncing ? 'disabled' : ''}>${isRestoring ? '回退中...' : '回退'}</button>
-                                                                `}
-                                                            </div>
-                                                        `;
-                                                    }).join('')}
-                                                    ${(c.files?.length || 0) > 25 ? `<div class="ttcs-muted" style="font-size:10.5px;">仅展示前 25 个文件（共 ${c.files.length} 个）</div>` : ''}
+                        ${isTrashTab ? `
+                            <div class="ttcs-muted" style="font-size:11.5px;">删除聊天会自动同步移入云端回收站（默认保留 30 天），其他设备同步时自动清除，误删随时一键捞回。</div>
+                            ${state.trashError ? `
+                                <div class="ttcs-muted" style="color:#fca5a5;">读取回收站失败：${escapeHtml(state.trashError)}</div>
+                            ` : state.trashLoading && state.trashItems.length === 0 ? `
+                                <div class="ttcs-muted">正在读取云端回收站...</div>
+                            ` : state.trashItems.length === 0 ? `
+                                <div class="ttcs-muted">云端回收站为空。</div>
+                            ` : `
+                                <div class="ttcs-hist-list">
+                                    ${state.trashItems.map((item) => {
+                                        const isConfirm = state.confirmTrashRestoreId === item.id;
+                                        const isRestoring = state.restoringTrashId === item.id;
+                                        return `
+                                            <div class="ttcs-hist-item">
+                                                <div class="ttcs-hist-file-row">
+                                                    <span class="ttcs-hist-file-info" title="${escapeHtml(item.path)}">
+                                                        <span class="ttcs-hist-status is-D">已删</span>
+                                                        <span class="ttcs-hist-file-name"><strong>${escapeHtml(formatHistoryFileName(item.path))}</strong></span>
+                                                    </span>
+                                                    ${item.fileBackedUp ? (isConfirm ? `
+                                                        <span style="display:inline-flex;gap:4px;flex-shrink:0;">
+                                                            <button type="button" class="ttcs-btn" data-trash-cancel="1" style="padding:2px 6px;font-size:10.5px;">取消</button>
+                                                            <button type="button" class="ttcs-btn" data-trash-do="${escapeHtml(item.id)}" data-trash-path="${escapeHtml(item.path)}" style="padding:2px 7px;font-size:10.5px;border-color:rgba(52,199,89,0.6);color:#86efac;">确认恢复</button>
+                                                        </span>
+                                                    ` : `
+                                                        <button type="button" class="ttcs-btn" data-trash-ask="${escapeHtml(item.id)}" style="padding:2px 7px;font-size:10.5px;flex-shrink:0;" ${isRestoring || state.isSyncing ? 'disabled' : ''}>${isRestoring ? '恢复中...' : '恢复'}</button>
+                                                    `) : '<span class="ttcs-muted" style="font-size:10.5px;">仅记录</span>'}
                                                 </div>
-                                            ` : ''}
-                                        </div>
-                                    `;
-                                }).join('')}
-                            </div>
+                                                <div class="ttcs-muted" style="font-size:11px;display:flex;justify-content:space-between;">
+                                                    <span>来源：${escapeHtml(item.deviceName || '未知设备')}</span>
+                                                    <span title="${escapeHtml(formatTime(item.deletedAtMs))}">${escapeHtml(formatRelativeTime(item.deletedAtMs))}</span>
+                                                </div>
+                                            </div>
+                                        `;
+                                    }).join('')}
+                                </div>
+                            `}
+                        ` : `
+                            ${state.historyError ? `
+                                <div class="ttcs-muted" style="color:#fca5a5;">读取历史失败：${escapeHtml(state.historyError)}</div>
+                            ` : state.historyLoading && state.historyCommits.length === 0 ? `
+                                <div class="ttcs-muted">正在读取云端历史版本...</div>
+                            ` : state.historyCommits.length === 0 ? `
+                                <div class="ttcs-muted">暂无历史版本记录。</div>
+                            ` : `
+                                <div class="ttcs-hist-list">
+                                    ${state.historyCommits.map((c) => {
+                                        const expanded = state.expandedCommits.has(c.hash);
+                                        const shownFiles = (c.files || []).slice(0, 25);
+                                        return `
+                                            <div class="ttcs-hist-item">
+                                                <div class="ttcs-hist-head" data-hist-toggle="${escapeHtml(c.hash)}">
+                                                    <span>
+                                                        <span style="opacity:0.7;margin-right:4px;">${expanded ? '▾' : '▸'}</span>
+                                                        <strong title="${escapeHtml(formatTime(c.timestampMs))}">${escapeHtml(formatRelativeTime(c.timestampMs))}</strong>
+                                                        <span class="ttcs-muted" style="margin-left:6px;">${c.files?.length || 0} 个文件</span>
+                                                    </span>
+                                                    <span class="ttcs-muted" style="font-family:monospace;font-size:11px;">${escapeHtml(c.shortHash)}</span>
+                                                </div>
+                                                ${expanded ? `
+                                                    <div class="ttcs-hist-files">
+                                                        ${shownFiles.length === 0 ? '<div class="ttcs-muted">无文本文件变动</div>' : shownFiles.map((f) => {
+                                                            const key = `${c.hash}::${f.path}`;
+                                                            const isConfirm = state.confirmRestoreKey === key;
+                                                            const isRestoring = state.restoringKey === key;
+                                                            const statusLabel = f.status === 'A' ? '新增' : f.status === 'D' ? '删除' : '修改';
+                                                            return `
+                                                                <div class="ttcs-hist-file-row">
+                                                                    <span class="ttcs-hist-file-info" title="${escapeHtml(f.path)}">
+                                                                        <span class="ttcs-hist-status is-${escapeHtml(f.status)}">${statusLabel}</span>
+                                                                        <span class="ttcs-hist-file-name">${escapeHtml(formatHistoryFileName(f.path))}</span>
+                                                                    </span>
+                                                                    ${isConfirm ? `
+                                                                        <span style="display:inline-flex;gap:4px;flex-shrink:0;">
+                                                                            <button type="button" class="ttcs-btn" data-restore-cancel="1" style="padding:2px 6px;font-size:10.5px;">取消</button>
+                                                                            <button type="button" class="ttcs-btn" data-restore-do="${escapeHtml(key)}" style="padding:2px 7px;font-size:10.5px;border-color:rgba(96,165,250,0.6);color:#bfdbfe;">确认回退</button>
+                                                                        </span>
+                                                                    ` : `
+                                                                        <button type="button" class="ttcs-btn" data-restore-ask="${escapeHtml(key)}" style="padding:2px 7px;font-size:10.5px;flex-shrink:0;" ${isRestoring || state.isSyncing ? 'disabled' : ''}>${isRestoring ? '回退中...' : '回退'}</button>
+                                                                    `}
+                                                                </div>
+                                                            `;
+                                                        }).join('')}
+                                                        ${(c.files?.length || 0) > 25 ? `<div class="ttcs-muted" style="font-size:10.5px;">仅展示前 25 个文件（共 ${c.files.length} 个）</div>` : ''}
+                                                    </div>
+                                                ` : ''}
+                                            </div>
+                                        `;
+                                    }).join('')}
+                                </div>
+                            `}
                         `}
                     </div>
                 `;
@@ -2182,14 +2514,47 @@ function bindPanelInteractions() {
         state.activeSpecialPanel = opening ? 'rollback' : '';
         renderAll();
         if (opening && isHistoryApiConfigured()) {
-            fetchCloudHistory();
+            if (state.rollbackSubTab === 'trash') fetchCloudTrash();
+            else fetchCloudHistory();
         }
+    });
+    panelEl.querySelectorAll('[data-rollback-sub]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            state.rollbackSubTab = btn.getAttribute('data-rollback-sub') || 'trash';
+            renderAll();
+            if (isHistoryApiConfigured()) {
+                if (state.rollbackSubTab === 'trash') fetchCloudTrash();
+                else fetchCloudHistory();
+            }
+        });
     });
     panelEl.querySelector('#ttcs-go-history-cfg')?.addEventListener('click', () => {
         state.activeTab = 'server';
         renderAll({ resetScroll: true });
     });
-    panelEl.querySelector('#ttcs-hist-refresh')?.addEventListener('click', () => fetchCloudHistory());
+    panelEl.querySelector('#ttcs-hist-refresh')?.addEventListener('click', () => {
+        if (state.rollbackSubTab === 'trash') fetchCloudTrash();
+        else fetchCloudHistory();
+    });
+    panelEl.querySelectorAll('[data-trash-ask]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            state.confirmTrashRestoreId = btn.getAttribute('data-trash-ask') || '';
+            renderAll();
+        });
+    });
+    panelEl.querySelectorAll('[data-trash-cancel]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            state.confirmTrashRestoreId = '';
+            renderAll();
+        });
+    });
+    panelEl.querySelectorAll('[data-trash-do]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const id = btn.getAttribute('data-trash-do') || '';
+            const relPath = btn.getAttribute('data-trash-path') || '';
+            if (id) restoreFromCloudTrash(id, relPath);
+        });
+    });
     panelEl.querySelectorAll('[data-hist-toggle]').forEach((el) => {
         el.addEventListener('click', () => {
             const hash = el.getAttribute('data-hist-toggle');
