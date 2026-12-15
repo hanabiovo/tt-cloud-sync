@@ -158,6 +158,8 @@ const state = {
     localDirtyCount: 0,
     localDirtyLabels: new Set(),
     offlineDirtyGuard: false,
+    showMirrorConfirm: false,
+    confirmUnpairServerId: '',
     lastFocusPullAt: 0,
     pushDebounceTimer: null,
     activeDirection: null,
@@ -593,7 +595,7 @@ function stopSuppressingNativeProgressPopup() {
 
 // -------------------- Core Sync Engine --------------------
 
-async function runSingleOperation(direction, server) {
+async function runSingleOperation(direction, server, mode = 'Incremental') {
     state.activeDirection = direction;
     state.activePaths = new Set();
     state.progress = {
@@ -610,29 +612,33 @@ async function runSingleOperation(direction, server) {
     const command = direction === 'pull' ? 'tt_sync_pull' : 'tt_sync_push';
     const report = await tauriInvoke(command, {
         server_device_id: server.server_device_id,
-        mode: 'Incremental',
+        mode,
         options: buildSyncOptions(),
     });
 
     return { report, files: Array.from(state.activePaths) };
 }
 
-function summarizeReport(direction, report, files, triggerLabel) {
+function summarizeReport(direction, report, files, triggerLabel, mode = 'Incremental') {
     const result = report?.result || {};
     const status = result.status || 'unknown';
     const now = Date.now();
-    const dirLabel = direction === 'pull' ? '拉取' : '上传';
+    const isMirror = mode === 'Mirror';
+    const dirLabel = isMirror
+        ? (direction === 'pull' ? '镜像拉取' : '镜像上传')
+        : (direction === 'pull' ? '拉取' : '上传');
 
     if (status === 'completed') {
         const summary = result.summary || { files_total: 0, bytes_total: 0, files_deleted: 0 };
-        if (summary.files_total > 0) {
+        if (summary.files_total > 0 || summary.files_deleted > 0) {
             appendLog({
                 time: now,
                 ok: true,
                 direction: dirLabel,
                 trigger: triggerLabel,
-                filesTotal: summary.files_total,
-                bytesTotal: summary.bytes_total,
+                filesTotal: summary.files_total || 0,
+                filesDeleted: summary.files_deleted || 0,
+                bytesTotal: summary.bytes_total || 0,
                 files: files.slice(0, 40),
                 safetyNote: '',
             });
@@ -640,6 +646,7 @@ function summarizeReport(direction, report, files, triggerLabel) {
         return {
             ok: true,
             filesTotal: summary.files_total || 0,
+            filesDeleted: summary.files_deleted || 0,
             bytesTotal: summary.bytes_total || 0,
             files,
         };
@@ -659,6 +666,7 @@ function summarizeReport(direction, report, files, triggerLabel) {
             direction: dirLabel,
             trigger: triggerLabel,
             filesTotal: 0,
+            filesDeleted: 0,
             bytesTotal: 0,
             files: files.slice(0, 20),
             error: friendly,
@@ -667,7 +675,7 @@ function summarizeReport(direction, report, files, triggerLabel) {
         return { ok: false, error: friendly, safetyNote, files };
     }
 
-    return { ok: true, filesTotal: 0, bytesTotal: 0, files };
+    return { ok: true, filesTotal: 0, filesDeleted: 0, bytesTotal: 0, files };
 }
 
 async function handlePostPullRefresh(pulledCount, pulledPaths, silent = false) {
@@ -712,6 +720,102 @@ function isTransientSyncError(rawMessage) {
         || lower.includes('error sending request')
         || lower.includes('connection')
         || lower.includes('network');
+}
+
+async function runMirrorSync(direction) {
+    if (!state.tauriAvailable) {
+        showToast('当前不在 TauriTavern 环境中');
+        return;
+    }
+    const server = getSelectedServer();
+    if (!server) return;
+    if (!server.permissions?.mirror_delete) {
+        showToast('当前服务器未开启镜像删除权限');
+        return;
+    }
+    if (state.isSyncing) {
+        showToast('同步正在进行中，请稍候');
+        return;
+    }
+    if (getEffectiveDatasetIds().length === 0) {
+        showToast('请先在「范围」中至少勾选一项要清理的数据');
+        return;
+    }
+
+    state.showMirrorConfirm = false;
+    state.isSyncing = true;
+    state.lastError = '';
+    state.lastSyncBanner = null;
+    state.statusTone = 'syncing';
+    state.statusText = '清理中';
+    startSuppressingNativeProgressPopup();
+    renderAll();
+
+    try {
+        const { report, files } = await runSingleOperation(direction, server, 'Mirror');
+        const res = summarizeReport(direction, report, files, '手动清理', 'Mirror');
+        if (!res.ok) {
+            throw new Error(res.safetyNote ? `${res.error}（${res.safetyNote}）` : res.error);
+        }
+
+        if (direction === 'push') {
+            state.localDirtyCount = 0;
+            state.localDirtyLabels.clear();
+            state.offlineDirtyGuard = false;
+        }
+
+        state.statusTone = 'idle';
+        state.statusText = '已同步';
+        const delCount = res.filesDeleted || 0;
+        const syncCount = res.filesTotal || 0;
+        const dirText = direction === 'push' ? '已将本机删除同步到云端' : '已按云端清理本机已删文件';
+        state.lastSyncBanner = {
+            ok: true,
+            text: delCount > 0 || syncCount > 0
+                ? `${dirText} · 清理 ${delCount} 个 / 同步 ${syncCount} 个文件`
+                : `${dirText} · 无需清理`,
+            timeMs: Date.now(),
+        };
+        await refreshServerAndCatalog();
+
+        if (direction === 'pull' && (syncCount > 0 || delCount > 0)) {
+            await handlePostPullRefresh(syncCount + delCount, res.files, false);
+        } else {
+            showToast(state.lastSyncBanner.text);
+        }
+    } catch (err) {
+        const msg = translateSyncError(err?.message || err);
+        state.statusTone = 'error';
+        state.statusText = '清理失败';
+        state.lastError = msg;
+        state.lastSyncBanner = {
+            ok: false,
+            text: `清理失败 · ${msg}`,
+            timeMs: Date.now(),
+        };
+        showToast(`清理失败：${msg}`);
+    } finally {
+        state.isSyncing = false;
+        state.activeDirection = null;
+        state.progress = null;
+        stopSuppressingNativeProgressPopup();
+        renderAll();
+    }
+}
+
+async function handleRemoveServer(serverId) {
+    try {
+        await tauriInvoke('tt_sync_remove_server', { server_device_id: serverId });
+        state.confirmUnpairServerId = '';
+        if (state.config.selectedServerId === serverId) {
+            state.config.selectedServerId = '';
+            saveConfig();
+        }
+        showToast('已解绑该服务器');
+        await refreshServerAndCatalog();
+    } catch (err) {
+        showToast(`解绑失败：${translateSyncError(err?.message || err)}`);
+    }
 }
 
 async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 0) {
@@ -1245,7 +1349,37 @@ function renderSyncTab(server) {
             </button>
             <button type="button" class="ttcs-btn" id="ttcs-btn-pull" ${state.isSyncing ? 'disabled' : ''}>仅拉取</button>
             <button type="button" class="ttcs-btn" id="ttcs-btn-push" ${state.isSyncing ? 'disabled' : ''}>仅上传</button>
+            <button type="button" class="ttcs-btn" id="ttcs-btn-mirror-toggle" title="将删除的整份会话、角色卡或世界书同步删除" ${state.isSyncing ? 'disabled' : ''}>同步删除</button>
         </div>
+
+        ${state.showMirrorConfirm ? (() => {
+            const labelMap = new Map(DATASET_GROUPS.flatMap((g) => g.items.map((i) => [i.id, i.label])));
+            const scopeNames = activeIds.map((id) => labelMap.get(id) || id);
+            const scopePreview = scopeNames.length <= 6
+                ? scopeNames.join('、')
+                : `${scopeNames.slice(0, 6).join('、')} 等 ${scopeNames.length} 项`;
+            const hasPerm = Boolean(server.permissions?.mirror_delete);
+            return `
+                <div class="ttcs-card" style="border-color: rgba(255,77,79,0.42); background: rgba(255,77,79,0.07);">
+                    <div class="ttcs-section-title" style="color:#fca5a5;">
+                        <span>确认同步删除（镜像清理）</span>
+                        <button type="button" class="ttcs-btn" id="ttcs-mirror-cancel" style="padding:2px 8px;font-size:11px;">取消</button>
+                    </div>
+                    <div class="ttcs-muted">
+                        <div>作用范围（当前已选 ${activeIds.length} 项）：<strong>${escapeHtml(scopePreview || '未勾选')}</strong></div>
+                        <div style="margin-top:4px;">仅在删除整份会话、角色卡或世界书文件时需要此操作；修改条目或删单条世界书条目用日常同步即可。</div>
+                    </div>
+                    ${hasPerm ? `
+                        <div class="ttcs-actions">
+                            <button type="button" class="ttcs-btn" id="ttcs-mirror-push" style="border-color:rgba(255,77,79,0.45);color:#fca5a5;" ${state.isSyncing ? 'disabled' : ''}>把本机删除同步到云端</button>
+                            <button type="button" class="ttcs-btn" id="ttcs-mirror-pull" style="border-color:rgba(245,166,35,0.45);color:#fde68a;" ${state.isSyncing ? 'disabled' : ''}>按云端清理本机已删文件</button>
+                        </div>
+                    ` : `
+                        <div class="ttcs-muted" style="color:#f7bc54;">当前配对未开启镜像删除权限（mirror_delete）。如需使用，请在服务端执行 <code>tt-sync pair open --rw --mirror</code>，并在「服务器」页解绑后重新绑定。</div>
+                    `}
+                </div>
+            `;
+        })() : ''}
 
         <div id="ttcs-live-progress"></div>
 
@@ -1407,7 +1541,7 @@ function renderLogsTab() {
                 ${state.logs.map((log, idx) => `
                     <div class="ttcs-log-item">
                         <div class="ttcs-log-head" data-log-toggle="${idx}">
-                            <span>${log.ok ? '✅' : '❌'} ${escapeHtml(log.direction)} · ${escapeHtml(log.trigger)} · ${log.ok ? `${log.filesTotal} 文件 (${formatBytes(log.bytesTotal)})` : escapeHtml(log.error || '失败')}</span>
+                            <span>${log.ok ? '✅' : '❌'} ${escapeHtml(log.direction)} · ${escapeHtml(log.trigger)} · ${log.ok ? `${log.filesTotal} 文件${log.filesDeleted ? ` / 删 ${log.filesDeleted}` : ''} (${formatBytes(log.bytesTotal)})` : escapeHtml(log.error || '失败')}</span>
                             <span class="ttcs-muted" title="${escapeHtml(formatTime(log.time))}">${escapeHtml(formatRelativeTime(log.time))}</span>
                         </div>
                         ${log.safetyNote ? `<div class="ttcs-muted" style="margin-top:4px;color:#5ee384;">${escapeHtml(log.safetyNote)}</div>` : ''}
@@ -1446,8 +1580,16 @@ function renderServerTab(server) {
                     </div>
                 `}
                 <div class="ttcs-row ttcs-muted">
-                    <span>权限：${server.permissions?.read ? '可读' : ''}${server.permissions?.write ? ' / 可写' : ''}${server.permissions?.mirror_delete ? ' / 镜像删' : ' / 禁删'}</span>
+                    <span>权限：${server.permissions?.read ? '可读' : ''}${server.permissions?.write ? ' / 可写' : ''}${server.permissions?.mirror_delete ? ' / 可镜像删' : ' / 禁删'}</span>
                     <span title="${escapeHtml(formatTime(server.last_sync_ms))}">上次同步：${escapeHtml(formatRelativeTime(server.last_sync_ms))}</span>
+                </div>
+                <div class="ttcs-actions" style="justify-content:flex-end;">
+                    ${state.confirmUnpairServerId === server.server_device_id ? `
+                        <button type="button" class="ttcs-btn" id="ttcs-unpair-cancel" style="padding:3px 9px;font-size:11.5px;">取消</button>
+                        <button type="button" class="ttcs-btn" id="ttcs-unpair-confirm" style="padding:3px 9px;font-size:11.5px;border-color:rgba(255,77,79,0.5);color:#fca5a5;">确认解绑</button>
+                    ` : `
+                        <button type="button" class="ttcs-btn" id="ttcs-unpair-ask" style="padding:3px 9px;font-size:11.5px;opacity:0.8;">解绑此服务器</button>
+                    `}
                 </div>
             </div>
         ` : ''}
@@ -1596,6 +1738,33 @@ function bindPanelInteractions() {
     panelEl.querySelector('#ttcs-btn-both')?.addEventListener('click', () => runSync('both', '手动'));
     panelEl.querySelector('#ttcs-btn-pull')?.addEventListener('click', () => runSync('pull', '手动'));
     panelEl.querySelector('#ttcs-btn-push')?.addEventListener('click', () => runSync('push', '手动'));
+    panelEl.querySelector('#ttcs-btn-mirror-toggle')?.addEventListener('click', () => {
+        state.showMirrorConfirm = !state.showMirrorConfirm;
+        renderAll();
+    });
+    panelEl.querySelector('#ttcs-mirror-cancel')?.addEventListener('click', () => {
+        state.showMirrorConfirm = false;
+        renderAll();
+    });
+    panelEl.querySelector('#ttcs-mirror-push')?.addEventListener('click', () => runMirrorSync('push'));
+    panelEl.querySelector('#ttcs-mirror-pull')?.addEventListener('click', () => runMirrorSync('pull'));
+
+    panelEl.querySelector('#ttcs-unpair-ask')?.addEventListener('click', () => {
+        const srv = getSelectedServer();
+        if (srv) {
+            state.confirmUnpairServerId = srv.server_device_id;
+            renderAll();
+        }
+    });
+    panelEl.querySelector('#ttcs-unpair-cancel')?.addEventListener('click', () => {
+        state.confirmUnpairServerId = '';
+        renderAll();
+    });
+    panelEl.querySelector('#ttcs-unpair-confirm')?.addEventListener('click', () => {
+        if (state.confirmUnpairServerId) {
+            handleRemoveServer(state.confirmUnpairServerId);
+        }
+    });
 
     panelEl.querySelector('#ttcs-auto-master')?.addEventListener('change', (e) => {
         state.config.autoSyncEnabled = Boolean(e.target.checked);
