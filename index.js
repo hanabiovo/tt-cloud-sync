@@ -1,4 +1,4 @@
-// TT Cloud Sync (tt-cloud-sync) v0.9.2
+// TT Cloud Sync (tt-cloud-sync) v0.9.4
 // Single-source-of-truth cloud sync frontend extension for TauriTavern (powered by TT-Sync).
 
 const STORAGE_CONFIG_KEY = 'tt_cloud_sync_config_v1';
@@ -167,6 +167,7 @@ const state = {
     isApplyingRemoteDelete: false,
     deleteJobs: new Map(),
     pendingAutoPush: false,
+    review: null,
     pendingAutoPull: false,
     dirtyDatasets: initialDirty.dirtyDatasets, // { [datasetId]: { seq, uploadedSeq } }
     dirtyChatPaths: new Set(initialDirty.dirtyChatPaths), // exact relative chat paths with unpushed local edits
@@ -825,7 +826,7 @@ async function refreshServerAndCatalog() {
                     state.statusText = '待确认';
                 } else if (hasUnpushedEdits(activeIds)) {
                     state.statusTone = 'pending';
-                    state.statusText = '待上传';
+                    state.statusText = '待确认';
                 } else {
                     state.statusTone = 'idle';
                     state.statusText = '已连接';
@@ -1102,6 +1103,7 @@ async function runMirrorSync(direction) {
     const pushStartSnap = snapshotDirtySeqs(targetIds);
     state.activeSpecialPanel = '';
     state.confirmMirrorDirection = '';
+    state.review = null;
     state.isSyncing = true;
     state.lastError = '';
     state.lastSyncBanner = null;
@@ -1359,6 +1361,26 @@ async function verifyChatRevisions(serverId, ids, paths) {
     return verified;
 }
 
+function pendingSummary(ids, snapshot = null, pushed = null, verified = new Set()) {
+    const labels = DATASET_GROUPS.flatMap(group => group.items);
+    return getDirtyDatasetIds().filter(id => ids.includes(id)).map(id => {
+        const label = labels.find(item => item.id === id)?.label || id;
+        const count = getPendingDirtyCount([id]);
+        const paths = [...state.dirtyChatPaths].filter(p => inferDatasetIdFromPath(p) === id);
+        let reason = '';
+        if (snapshot) {
+            if (!pushed) reason = '本轮仅拉取';
+            else if (state.dirtyDatasets[id].seq > (snapshot[id] || 0)) reason = '上传开始后又有事件';
+            else if (CHAT_DATASETS.includes(id) && !paths.length) reason = '缺少聊天路径';
+            else if (CHAT_DATASETS.includes(id) && isHistoryApiConfigured()) {
+                reason = `${paths.filter(p => !verified.has(p)).length}/${paths.length} 个路径未通过哈希核验`;
+            } else if (!pushed.filesTotal) reason = '本轮上传 0 个文件';
+            else reason = '上传清单未覆盖待确认项';
+        }
+        return label + ' ' + count + ' 次' + (reason ? '（' + reason + '）' : '');
+    }).join('、');
+}
+
 function confirmUpload(snapshot, ids, result, verified) {
     const confirmed = ids.filter(id => {
         const dirty = [...state.dirtyChatPaths].filter(path => inferDatasetIdFromPath(path) === id);
@@ -1370,12 +1392,36 @@ function confirmUpload(snapshot, ids, result, verified) {
             return Boolean(result.ok) && id.startsWith('settings.');
         }
         if (dirty.length) return dirty.every(p => result.files.includes(p));
+        if (CHAT_DATASETS.includes(id)) return false;
         return ids.length === 1 || result.files.some(p => inferDatasetIdFromPath(p) === id);
     });
     acknowledgeUploadedSeqs(snapshot, confirmed);
 }
 
+// Only offer review for events included in this server's completed push.
+function reviewableIds() {
+    const r = state.review;
+    if (!r || state.isSyncing || state.isGenerating || r.serverId !== getSelectedServer()?.server_device_id) return [];
+    return Object.keys(r.snapshot).filter(id => getEffectiveDatasetIds().includes(id)
+        && hasUnpushedEdits([id]) && state.dirtyDatasets[id]?.seq === r.snapshot[id]
+        && !(CHAT_DATASETS.includes(id) && isHistoryApiConfigured()
+            && [...state.dirtyChatPaths].some(path => inferDatasetIdFromPath(path) === id)));
+}
+
+function reviewPending(id) {
+    if (!reviewableIds().includes(id)) return showToast('状态已变化，请重新同步');
+    const r = state.review;
+    if (!window.confirm(`已自行核对两端内容一致？\n${pendingSummary([id])}\n这会解除该类别的防覆盖保护，之后允许拉取。不会上传文件。未核对请取消。`)) return;
+    if (r !== state.review || !reviewableIds().includes(id)) return;
+    acknowledgeUploadedSeqs(r.snapshot, [id]);
+    state.lastSyncBanner = null;
+    state.statusTone = hasUnpushedEdits(getEffectiveDatasetIds()) ? 'pending' : 'idle';
+    state.statusText = state.statusTone === 'pending' ? '待确认' : '已核对';
+    renderAll();
+}
+
 function selectServer(id) {
+    state.review = null;
     if (id !== state.config.selectedServerId) {
         clearAutoTimers();
         state.config.autoSyncEnabled = false;
@@ -1781,6 +1827,7 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
         return;
     }
 
+    state.review = null;
     state.isSyncing = true;
     state.lastError = '';
     state.tombstoneConflictNote = '';
@@ -1796,7 +1843,8 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
     let syncSucceeded = false;
     let followScope = [];
     const ensureTarget = () => {
-        if (state.isGenerating || getSelectedServer()?.server_device_id !== serverId) throw new Error('生成中或目标服务器发生变化，请稍后重新同步');
+        if (getSelectedServer()?.server_device_id !== serverId) throw new Error('目标服务器发生变化，请重新同步');
+        if (state.isGenerating) throw new Error('同步期间开始生成，本轮后续操作已暂停');
         if (!isManual && (!state.config.autoSyncEnabled || effectiveIds.some(id => !getEffectiveDatasetIds().includes(id)))) {
             throw new Error('自动同步设置已改变，本轮已取消');
         }
@@ -1843,6 +1891,7 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
                 error.rawError = res.rawError;
                 throw error;
             }
+            ensureTarget();
             files.forEach(path => jobPaths.add(path));
             return res;
         };
@@ -1860,6 +1909,7 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
         const pushStartSnap = snapshotDirtySeqs(pushIds);
         const pushed = pushIds.length ? await checked('push', pushIds) : null;
         const verified = await verifyChatRevisions(serverId, currentScope(), jobPaths);
+        ensureTarget();
         if (pushed) {
             pushedFilesTotal = pushed.filesTotal;
             confirmUpload(pushStartSnap, pushIds, pushed, verified);
@@ -1880,7 +1930,7 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
         const pendingEdits = hasUnpushedEdits(active);
         const partial = blocked.size > 0 || pendingEdits;
         state.statusTone = partial ? 'pending' : 'idle';
-        state.statusText = blocked.size ? '同步受阻' : pendingEdits ? '待上传' : '已同步';
+        state.statusText = blocked.size ? '同步受阻' : pendingEdits ? '待确认' : '已同步';
         const nowMs = Date.now();
         if (action === 'pull') {
             state.lastSyncBanner = {
@@ -1905,9 +1955,10 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
             };
         }
         if (partial) {
+            if (pushed && !blocked.size) state.review = {serverId, snapshot: pushStartSnap};
             const message = blocked.size
                 ? '聊天同步已暂停，请检查删除冲突、未送达的删除请求或回收站接口。'
-                : '仍有本地改动未核实，本次未确认全部上传。请核对两端版本。';
+                : `本轮拉取 ${pulledFilesTotal} / 上传 ${pushedFilesTotal} 个文件 · 待确认 · ${pendingSummary(active, pushStartSnap, pushed, verified)}`;
             if (blocked.size && !state.tombstoneConflictNote) state.tombstoneConflictNote = message;
             state.lastSyncBanner = {ok:false, text:message, timeMs:nowMs};
             if (isManual) showToast(message);
@@ -1993,7 +2044,7 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
                 }, 2000);
             }
         }
-        state.pendingAutoPush = false;
+        if (!state.isGenerating) state.pendingAutoPush = false;
     }
 }
 
@@ -2034,14 +2085,13 @@ function scheduleAutoPush(customLabel = '', datasetId = '') {
         if (relChat) state.dirtyChatPaths.add(relChat);
     }
 
-    const label = customLabel || getCurrentChatLabel();
-    if (label) state.localDirtyLabels.add(label);
+
     saveDirtyState();
 
     const server = getSelectedServer();
     if (!state.isSyncing && server) {
         state.statusTone = 'pending';
-        state.statusText = state.offlineDirtyGuard ? '待确认' : '待上传';
+        state.statusText = state.offlineDirtyGuard ? '待确认' : '待检查';
         renderPillOnly();
     }
 
@@ -2089,19 +2139,46 @@ function bindSillyTavernEvents() {
     const eventTypes = ctx?.eventTypes;
 
     if (eventSource && eventTypes) {
-        const onGenStart = () => { state.isGenerating = true; };
-        const onGenEnd = () => {
+        // TT emits STARTED even for prompt previews and early returns. ENDED
+        // is tied to hiding the stop button, not the lifetime of Generate().
+        const host = import(new URL('./script.js', document.baseURI).href)
+            .catch(error => {
+                console.warn('[TT Cloud Sync] Using generation events only', error);
+                return null;
+            });
+        let epoch = 0;
+        const finish = (ticket) => {
+            if (ticket !== epoch || !state.isGenerating) return;
             state.isGenerating = false;
             if (state.pendingAutoPull) {
                 state.pendingAutoPull = false;
                 triggerAutoPull('自动');
-            } else if (state.pendingAutoPush) {
+            }
+            if (state.pendingAutoPush && !state.isSyncing) {
                 state.pendingAutoPush = false;
                 if (state.config.autoSyncEnabled && state.config.autoPushAfterChat && !state.offlineDirtyGuard) {
                     const ids = (state.scheduledPushDatasetIds || []).filter(id => getEffectiveDatasetIds().includes(id));
                     if (ids.length && state.scheduledPushServerId === getSelectedServer()?.server_device_id) runSync('push', '自动', 0, ids);
                 }
             }
+        };
+
+        const onGenStart = (_type, _options, dryRun) => {
+            if (dryRun === true) return;
+            const ticket = ++epoch;
+            state.isGenerating = true;
+            // Never return this promise to the emitter: Generate awaits STARTED.
+            void host.then(async api => {
+                if (ticket !== epoch || typeof api?.waitForGenerationIdle !== 'function') return;
+                await api.waitForGenerationIdle();
+                finish(ticket);
+            }).catch(error => console.warn('[TT Cloud Sync] Idle wait failed', error));
+        };
+        const onGenEnd = () => {
+            const ticket = epoch;
+            void host.then(api => {
+                if (typeof api?.waitForGenerationIdle !== 'function') finish(ticket);
+            });
         };
 
         if (eventTypes.GENERATION_STARTED) eventSource.on(eventTypes.GENERATION_STARTED, onGenStart);
@@ -2415,10 +2492,9 @@ function renderSyncTab(server) {
     const hasExtensionDatasets = activeIds.some((id) => id.startsWith('extensions.'));
     const isFirstTimeSync = !server.last_sync_ms;
     const pendingDirty = getPendingDirtyCount(activeIds);
-    const dirtyLabels = Array.from(state.localDirtyLabels);
     const dirtyHint = pendingDirty > 0
-        ? `本机自上次同步后有 ${pendingDirty} 次本地变动${dirtyLabels.length ? `（${dirtyLabels.slice(0, 3).join('、')}）` : ''}`
-        : '本机暂无未同步的新改动';
+        ? '待确认的本地事件 · ' + pendingSummary(activeIds)
+        : '所选范围暂无待确认的本地事件';
 
     return `
         <div class="ttcs-card">
@@ -2434,6 +2510,7 @@ function renderSyncTab(server) {
                 <span>${escapeHtml(dirtyHint)}</span>
                 <span class="ttcs-tag">保留较新 · 不删档</span>
             </div>
+            ${reviewableIds().map(id => `<button type="button" class="ttcs-btn" data-ttcs-review="${escapeHtml(id)}">已核对一致 · ${escapeHtml(pendingSummary([id]))}</button>`).join('')}
         </div>
 
         ${state.offlineDirtyGuard ? `
@@ -3084,6 +3161,8 @@ function bindPanelInteractions() {
 
     panelEl.querySelector('#ttcs-btn-both')?.addEventListener('click', () => runSync('both', '手动'));
     panelEl.querySelector('#ttcs-btn-pull')?.addEventListener('click', () => runSync('pull', '手动'));
+    panelEl.querySelectorAll('[data-ttcs-review]').forEach(btn =>
+        btn.addEventListener('click', () => reviewPending(btn.dataset.ttcsReview)));
     panelEl.querySelector('#ttcs-btn-push')?.addEventListener('click', () => runSync('push', '手动'));
     panelEl.querySelector('#ttcs-btn-mirror-toggle')?.addEventListener('click', () => {
         state.activeSpecialPanel = state.activeSpecialPanel === 'mirror' ? '' : 'mirror';
