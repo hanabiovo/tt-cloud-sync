@@ -110,14 +110,27 @@ const DATASET_GROUPS = [
     },
 ];
 
-const CHAT_PRESET_IDS = [
+// Scenario-based presets: Daily / Full Migration / Chat Only
+const DAILY_PRESET_IDS = [
     'chat.character.history',
     'chat.group.metadata',
     'chat.group.history',
     'character.cards',
     'character.avatars',
     'world.info',
+    'quick.replies',
 ];
+
+const CHAT_ONLY_PRESET_IDS = [
+    'chat.character.history',
+    'chat.group.metadata',
+    'chat.group.history',
+];
+
+const FULL_MIGRATION_EXCLUDE_PREFIXES = ['extensions.', 'agent.', 'secrets.'];
+const FULL_MIGRATION_EXCLUDE_IDS = new Set(['media.thumbnails', 'backups', 'vectors']);
+
+const SETUP_GUIDE_URL = 'https://github.com/hanabiovo/tt-cloud-sync/blob/main/docs/tt-sync-server-setup.md';
 
 const DEFAULT_CONFIG = {
     selectedServerId: '',
@@ -382,13 +395,20 @@ function getGroupedDatasets() {
     return groups;
 }
 
+function getFullMigrationDatasetIds() {
+    return getSupportedDatasetIds().filter((id) =>
+        !FULL_MIGRATION_EXCLUDE_IDS.has(id)
+        && !FULL_MIGRATION_EXCLUDE_PREFIXES.some((prefix) => id.startsWith(prefix)),
+    );
+}
+
 function getEffectiveDatasetIds() {
     const supportedSet = new Set(getSupportedDatasetIds());
     if (Array.isArray(state.config.datasetIds)) {
         return state.config.datasetIds.filter((id) => supportedSet.has(id));
     }
-    const chatIds = ['chat.character.history', 'chat.group.metadata', 'chat.group.history'].filter((id) => supportedSet.has(id));
-    if (chatIds.length > 0) return chatIds;
+    const daily = DAILY_PRESET_IDS.filter((id) => supportedSet.has(id));
+    if (daily.length > 0) return daily;
     return state.catalog?.default_dataset_ids || ['chat.character.history'];
 }
 
@@ -397,16 +417,12 @@ function applyDatasetPreset(presetKey) {
     const supportedSet = new Set(supported);
     let next = [];
 
-    if (presetKey === 'recommended') {
-        const defaults = state.catalog?.default_dataset_ids || [];
-        next = defaults.filter((id) => supportedSet.has(id));
-        if (next.length === 0) {
-            next = supported.filter((id) => !id.startsWith('secrets.') && !id.startsWith('agent.'));
-        }
+    if (presetKey === 'daily') {
+        next = DAILY_PRESET_IDS.filter((id) => supportedSet.has(id));
+    } else if (presetKey === 'migrate') {
+        next = getFullMigrationDatasetIds();
     } else if (presetKey === 'chat') {
-        next = CHAT_PRESET_IDS.filter((id) => supportedSet.has(id));
-    } else if (presetKey === 'agent') {
-        next = supported.filter((id) => id.startsWith('agent.'));
+        next = CHAT_ONLY_PRESET_IDS.filter((id) => supportedSet.has(id));
     } else if (presetKey === 'all') {
         next = [...supported];
     }
@@ -430,9 +446,9 @@ function detectActivePreset(selectedSet) {
     };
 
     if (sameSet(supported)) return 'all';
-    if (sameSet(state.catalog?.default_dataset_ids || [])) return 'recommended';
-    if (sameSet(CHAT_PRESET_IDS)) return 'chat';
-    if (sameSet(supported.filter((id) => id.startsWith('agent.')))) return 'agent';
+    if (sameSet(DAILY_PRESET_IDS)) return 'daily';
+    if (sameSet(getFullMigrationDatasetIds())) return 'migrate';
+    if (sameSet(CHAT_ONLY_PRESET_IDS)) return 'chat';
     return '';
 }
 
@@ -475,9 +491,9 @@ async function refreshServerAndCatalog() {
             state.catalog = catalog;
             state.config.datasetPolicyVersion = catalog.policy_version || 1;
             if (!Array.isArray(state.config.datasetIds)) {
-                const supported = catalog.supported_dataset_ids || [];
-                const chatOnly = supported.filter((id) => id.startsWith('chat.'));
-                state.config.datasetIds = chatOnly.length > 0 ? chatOnly : (catalog.default_dataset_ids || ['chat.character.history']);
+                const supportedSet = new Set(catalog.supported_dataset_ids || []);
+                const daily = DAILY_PRESET_IDS.filter((id) => supportedSet.has(id));
+                state.config.datasetIds = daily.length > 0 ? daily : (catalog.default_dataset_ids || ['chat.character.history']);
                 saveConfig();
             }
         }
@@ -1165,8 +1181,11 @@ function renderSyncTab(server) {
         `;
     }
 
-    const activeCount = getEffectiveDatasetIds().length;
+    const activeIds = getEffectiveDatasetIds();
+    const activeCount = activeIds.length;
     const totalCount = getSupportedDatasetIds().length;
+    const hasExtensionDatasets = activeIds.some((id) => id.startsWith('extensions.'));
+    const isFirstTimeSync = !server.last_sync_ms;
     const dirtyLabels = Array.from(state.localDirtyLabels);
     const dirtyHint = state.localDirtyCount > 0
         ? `本机自上次同步后有 ${state.localDirtyCount} 次聊天变动${dirtyLabels.length ? `（${dirtyLabels.slice(0, 3).join('、')}）` : ''}`
@@ -1188,8 +1207,18 @@ function renderSyncTab(server) {
             </div>
         </div>
 
+        ${isFirstTimeSync ? `
+            <div class="ttcs-card" style="border-color: rgba(96,165,250,0.35); background: rgba(59,130,246,0.08);">
+                <div class="ttcs-section-title" style="color:#bfdbfe;">首次同步两步建议</div>
+                <div class="ttcs-muted">
+                    <div>1. 在「范围」选 <strong>全量搬家</strong>，先在数据最全的设备上点 <strong>仅上传</strong>，再到新设备点 <strong>仅拉取</strong> 完成配平。</div>
+                    <div style="margin-top:3px;">2. 配平后切回 <strong>日常同步</strong> 或 <strong>仅聊天</strong>，再开启下方无感自动同步。</div>
+                </div>
+            </div>
+        ` : ''}
+
         <div class="ttcs-actions">
-            <button type="button" class="ttcs-btn ttcs-btn-primary" id="ttcs-btn-both" ${state.isSyncing ? 'disabled' : ''}>
+            <button type="button" class="ttcs-btn ttcs-btn-primary" id="ttcs-btn-both" title="先拉取云端更新，再上传本机改动" ${state.isSyncing ? 'disabled' : ''}>
                 ${state.isSyncing ? '同步进行中...' : '立即同步'}
             </button>
             <button type="button" class="ttcs-btn" id="ttcs-btn-pull" ${state.isSyncing ? 'disabled' : ''}>仅拉取</button>
@@ -1219,6 +1248,9 @@ function renderSyncTab(server) {
             </label>
             ${state.nativeAutoSyncEnabled && state.config.autoSyncEnabled ? `
                 <div class="ttcs-muted" style="color:#f7bc54;">检测到 TT 原生自动同步也处于开启状态，建议关闭原生定时同步，避免两端同时触发冲突。</div>
+            ` : ''}
+            ${hasExtensionDatasets && state.config.autoSyncEnabled ? `
+                <div class="ttcs-muted" style="color:#f7bc54;">提示：当前勾选了扩展目录，运行中自动同步易覆盖正在执行的扩展脚本，日常建议在「范围」中取消勾选扩展项。</div>
             ` : ''}
             ${state.config.autoSyncEnabled ? `
                 <div class="ttcs-muted" style="display:flex;flex-direction:column;gap:7px;padding-top:6px;border-top:1px solid rgba(255,255,255,0.08);">
@@ -1269,9 +1301,9 @@ function renderScopeTab() {
     return `
         <div class="ttcs-scope-toolbar">
             <div class="ttcs-preset-bar">
-                <button type="button" class="ttcs-preset-pill ${activePreset === 'recommended' ? 'is-active' : ''}" data-preset="recommended">★ 推荐</button>
-                <button type="button" class="ttcs-preset-pill ${activePreset === 'chat' ? 'is-active' : ''}" data-preset="chat">聊天</button>
-                <button type="button" class="ttcs-preset-pill ${activePreset === 'agent' ? 'is-active' : ''}" data-preset="agent">Agent</button>
+                <button type="button" class="ttcs-preset-pill ${activePreset === 'daily' ? 'is-active' : ''}" data-preset="daily" title="聊天 + 角色卡 + 人设 + 世界书 + 快速回复">★ 日常同步</button>
+                <button type="button" class="ttcs-preset-pill ${activePreset === 'migrate' ? 'is-active' : ''}" data-preset="migrate" title="标准全量搬家（含设置、预设与媒体，不含扩展与密钥）">全量搬家</button>
+                <button type="button" class="ttcs-preset-pill ${activePreset === 'chat' ? 'is-active' : ''}" data-preset="chat" title="仅角色聊天与群聊（极致轻量）">仅聊天</button>
                 <button type="button" class="ttcs-preset-pill ${activePreset === 'all' ? 'is-active' : ''}" data-preset="all">全部</button>
                 <button type="button" class="ttcs-preset-pill is-danger" id="ttcs-scope-clear">清空</button>
             </div>
@@ -1390,11 +1422,14 @@ function renderServerTab(server) {
         ` : ''}
 
         <div class="ttcs-card">
-            <div class="ttcs-section-title">绑定新的 TT-Sync 服务器（3 步引导）</div>
+            <div class="ttcs-section-title">
+                <span>绑定新的 TT-Sync 服务器（3 步引导）</span>
+                <a href="${SETUP_GUIDE_URL}" target="_blank" rel="noopener noreferrer" style="font-size:11.5px;color:#93c5fd;text-decoration:none;">查看部署教程 ↗</a>
+            </div>
             <div class="ttcs-muted">
                 <div><span class="ttcs-step-num">1</span>在服务端运行 <code>tt-sync pair open --rw</code> 获取一次性配对链接。</div>
                 <div style="margin-top:4px;"><span class="ttcs-step-num">2</span>将链接粘贴到下方输入框并点击绑定。</div>
-                <div style="margin-top:4px;"><span class="ttcs-step-num">3</span>回到「同步」页点击「立即同步」确认连通，再按需开启无感同步。</div>
+                <div style="margin-top:4px;"><span class="ttcs-step-num">3</span>首次建议先在「范围」选「全量搬家」配平设备，之后切回「日常同步」或「仅聊天」开启无感同步。</div>
             </div>
             <input type="text" class="ttcs-input" id="ttcs-pair-input" placeholder="粘贴 tauritavern://tt-sync/pair?v=2&..." />
             <div class="ttcs-actions">
