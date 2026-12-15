@@ -158,7 +158,7 @@ const state = {
     localDirtyCount: 0,
     localDirtyLabels: new Set(),
     offlineDirtyGuard: false,
-    showMirrorConfirm: false,
+    activeSpecialPanel: '', // '' | 'mirror' | 'rollback'
     confirmUnpairServerId: '',
     lastFocusPullAt: 0,
     pushDebounceTimer: null,
@@ -742,7 +742,7 @@ async function runMirrorSync(direction) {
         return;
     }
 
-    state.showMirrorConfirm = false;
+    state.activeSpecialPanel = '';
     state.isSyncing = true;
     state.lastError = '';
     state.lastSyncBanner = null;
@@ -1346,50 +1346,21 @@ function renderSyncTab(server) {
             </button>
             <button type="button" class="ttcs-btn" id="ttcs-btn-pull" ${state.isSyncing ? 'disabled' : ''}>仅拉取</button>
             <button type="button" class="ttcs-btn" id="ttcs-btn-push" ${state.isSyncing ? 'disabled' : ''}>仅上传</button>
-            <button type="button" class="ttcs-btn" id="ttcs-btn-mirror-toggle" title="彻底清理已删除的整份会话、角色卡或世界书" ${state.isSyncing ? 'disabled' : ''}>清理已删</button>
         </div>
-
-        ${state.showMirrorConfirm ? (() => {
-            const labelMap = new Map(DATASET_GROUPS.flatMap((g) => g.items.map((i) => [i.id, i.label])));
-            const scopeNames = activeIds.map((id) => labelMap.get(id) || id);
-            const scopePreview = scopeNames.length <= 6
-                ? scopeNames.join('、')
-                : `${scopeNames.slice(0, 6).join('、')} 等 ${scopeNames.length} 项`;
-            const hasPerm = Boolean(server.permissions?.mirror_delete);
-            return `
-                <div class="ttcs-card" style="border-color: rgba(255,77,79,0.42); background: rgba(255,77,79,0.07);">
-                    <div class="ttcs-section-title" style="color:#fca5a5;">
-                        <span>彻底清理已删文件</span>
-                        <button type="button" class="ttcs-btn" id="ttcs-mirror-cancel" style="padding:2px 8px;font-size:11px;">取消</button>
-                    </div>
-                    <div class="ttcs-muted">
-                        <div>平时同步为防误删，不会自动移除另一端已删掉的整份聊天、角色卡或世界书。</div>
-                        <div style="margin-top:4px;">当前作用范围（${activeIds.length} 项）：<strong>${escapeHtml(scopePreview || '未勾选')}</strong></div>
-                    </div>
-                    ${hasPerm ? `
-                        <div style="display:flex;flex-direction:column;gap:7px;">
-                            <button type="button" class="ttcs-btn" id="ttcs-mirror-push" style="justify-content:space-between;border-color:rgba(255,77,79,0.45);color:#fca5a5;" ${state.isSyncing ? 'disabled' : ''}>
-                                <span><strong>以本机为准 · 清理云端</strong></span>
-                                <span style="font-size:11px;opacity:0.8;">我刚在这台设备删了东西</span>
-                            </button>
-                            <button type="button" class="ttcs-btn" id="ttcs-mirror-pull" style="justify-content:space-between;border-color:rgba(245,166,35,0.45);color:#fde68a;" ${state.isSyncing ? 'disabled' : ''}>
-                                <span><strong>以云端为准 · 清理本机</strong></span>
-                                <span style="font-size:11px;opacity:0.8;">我在另一台设备删了东西</span>
-                            </button>
-                        </div>
-                    ` : `
-                        <div class="ttcs-muted" style="color:#f7bc54;">当前配对未开启删除权限（mirror_delete）。如需使用，请在服务端执行 <code>tt-sync pair open --rw --mirror</code>，并在「服务器」页解绑后重新绑定。</div>
-                    `}
-                </div>
-            `;
-        })() : ''}
 
         <div id="ttcs-live-progress"></div>
 
         ${state.lastSyncBanner ? `
             <div class="ttcs-result-banner ${state.lastSyncBanner.ok ? '' : 'is-err'}">
-                <span>${state.lastSyncBanner.ok ? '✅' : '❌'} ${escapeHtml(state.lastSyncBanner.text)}</span>
-                <span style="opacity:0.75;font-size:11px;flex-shrink:0;" title="${escapeHtml(formatTime(state.lastSyncBanner.timeMs))}">${escapeHtml(formatRelativeTime(state.lastSyncBanner.timeMs))}</span>
+                <span class="ttcs-result-left">
+                    <span class="ttcs-result-icon" aria-hidden="true">
+                        ${state.lastSyncBanner.ok
+                            ? '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>'
+                            : '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>'}
+                    </span>
+                    <span>${escapeHtml(state.lastSyncBanner.text)}</span>
+                </span>
+                <span class="ttcs-result-time" title="${escapeHtml(formatTime(state.lastSyncBanner.timeMs))}">${escapeHtml(formatRelativeTime(state.lastSyncBanner.timeMs))}</span>
             </div>
         ` : ''}
 
@@ -1401,9 +1372,15 @@ function renderSyncTab(server) {
         ` : ''}
 
         <div class="ttcs-card">
-            <label class="ttcs-toggle-row">
-                <span><strong>无感自动同步</strong>（打开/切回自动拉，聊完静置自动推）</span>
-                <input type="checkbox" id="ttcs-auto-master" ${state.config.autoSyncEnabled ? 'checked' : ''} />
+            <label class="ttcs-switch-row">
+                <span class="ttcs-switch-text">
+                    <span class="ttcs-switch-title">无感自动同步</span>
+                    <span class="ttcs-switch-sub">打开或切回前台自动拉取，聊完静置自动上传</span>
+                </span>
+                <span class="ttcs-switch">
+                    <input type="checkbox" id="ttcs-auto-master" ${state.config.autoSyncEnabled ? 'checked' : ''} />
+                    <span class="ttcs-switch-track"></span>
+                </span>
             </label>
             ${state.nativeAutoSyncEnabled && state.config.autoSyncEnabled ? `
                 <div class="ttcs-muted" style="color:#f7bc54;">检测到 TT 原生自动同步也处于开启状态，建议关闭原生定时同步，避免两端同时触发冲突。</div>
@@ -1412,23 +1389,108 @@ function renderSyncTab(server) {
                 <div class="ttcs-muted" style="color:#f7bc54;">提示：当前勾选了扩展目录，运行中自动同步易覆盖正在执行的扩展脚本，日常建议在「范围」中取消勾选扩展项。</div>
             ` : ''}
             ${state.config.autoSyncEnabled ? `
-                <div class="ttcs-muted" style="display:flex;flex-direction:column;gap:7px;padding-top:6px;border-top:1px solid rgba(255,255,255,0.08);">
-                    <label class="ttcs-toggle-row">
+                <div class="ttcs-auto-sublist">
+                    <label class="ttcs-sub-row">
                         <span>启动时自动拉取最新</span>
-                        <input type="checkbox" id="ttcs-auto-start" ${state.config.autoPullOnStart ? 'checked' : ''} />
+                        <span class="ttcs-switch is-sm">
+                            <input type="checkbox" id="ttcs-auto-start" ${state.config.autoPullOnStart ? 'checked' : ''} />
+                            <span class="ttcs-switch-track"></span>
+                        </span>
                     </label>
-                    <label class="ttcs-toggle-row">
+                    <label class="ttcs-sub-row">
                         <span>切回前台自动检查拉取</span>
-                        <input type="checkbox" id="ttcs-auto-focus" ${state.config.autoPullOnFocus ? 'checked' : ''} />
+                        <span class="ttcs-switch is-sm">
+                            <input type="checkbox" id="ttcs-auto-focus" ${state.config.autoPullOnFocus ? 'checked' : ''} />
+                            <span class="ttcs-switch-track"></span>
+                        </span>
                     </label>
-                    <label class="ttcs-toggle-row">
-                        <span>对话结束后静置 ${state.config.autoPushDebounceSec} 秒自动上传（生成期间暂停）</span>
-                        <input type="checkbox" id="ttcs-auto-push" ${state.config.autoPushAfterChat ? 'checked' : ''} />
-                    </label>
+                    <div class="ttcs-sub-row" style="cursor:default;">
+                        <span style="display:inline-flex;align-items:center;flex-wrap:wrap;gap:4px;">
+                            <span>聊完静置自动上传</span>
+                            <span class="ttcs-debounce-group">
+                                ${[5, 15, 30].map((sec) => `
+                                    <button type="button" class="ttcs-mini-chip ${Number(state.config.autoPushDebounceSec) === sec ? 'is-active' : ''}" data-debounce-sec="${sec}">${sec}s</button>
+                                `).join('')}
+                            </span>
+                        </span>
+                        <label class="ttcs-switch is-sm">
+                            <input type="checkbox" id="ttcs-auto-push" ${state.config.autoPushAfterChat ? 'checked' : ''} />
+                            <span class="ttcs-switch-track"></span>
+                        </label>
+                    </div>
                 </div>
             ` : `
-                <div class="ttcs-muted">当前为纯手动模式，建议先手动点击「立即同步」跑通后再开启无感同步。</div>
+                <div class="ttcs-muted" style="font-size:11.5px;">当前为纯手动模式，建议先点击「立即同步」跑通后再开启。</div>
             `}
+        </div>
+
+        <div class="ttcs-card">
+            <div class="ttcs-section-title">特殊操作</div>
+            <div class="ttcs-special-grid">
+                <button type="button" class="ttcs-special-btn ${state.activeSpecialPanel === 'mirror' ? 'is-active' : ''}" id="ttcs-btn-mirror-toggle" ${state.isSyncing ? 'disabled' : ''}>
+                    <span class="ttcs-special-btn-title">清理已删文件</span>
+                    <span class="ttcs-special-btn-sub">同步删除整份会话或角色卡</span>
+                </button>
+                <button type="button" class="ttcs-special-btn ${state.activeSpecialPanel === 'rollback' ? 'is-active' : ''}" id="ttcs-btn-rollback-toggle">
+                    <span class="ttcs-special-btn-title">备份与回退</span>
+                    <span class="ttcs-special-btn-sub">找回误删的世界书或历史版本</span>
+                </button>
+            </div>
+
+            ${state.activeSpecialPanel === 'mirror' ? (() => {
+                const labelMap = new Map(DATASET_GROUPS.flatMap((g) => g.items.map((i) => [i.id, i.label])));
+                const scopeNames = activeIds.map((id) => labelMap.get(id) || id);
+                const scopePreview = scopeNames.length <= 6
+                    ? scopeNames.join('、')
+                    : `${scopeNames.slice(0, 6).join('、')} 等 ${scopeNames.length} 项`;
+                const hasPerm = Boolean(server.permissions?.mirror_delete);
+                return `
+                    <div class="ttcs-card" style="margin-top:2px;border-color: rgba(255,77,79,0.38); background: rgba(255,77,79,0.06);">
+                        <div class="ttcs-section-title" style="color:#fca5a5;">
+                            <span>彻底清理已删文件</span>
+                            <button type="button" class="ttcs-btn" id="ttcs-special-close" style="padding:2px 8px;font-size:11px;">收起</button>
+                        </div>
+                        <div class="ttcs-muted">
+                            <div>平时同步为防误删，不会自动移除另一端已删掉的整份聊天、角色卡或世界书。</div>
+                            <div style="margin-top:4px;">当前作用范围（${activeIds.length} 项）：<strong>${escapeHtml(scopePreview || '未勾选')}</strong></div>
+                        </div>
+                        ${hasPerm ? `
+                            <div style="display:flex;flex-direction:column;gap:7px;">
+                                <button type="button" class="ttcs-btn" id="ttcs-mirror-push" style="justify-content:space-between;border-color:rgba(255,77,79,0.45);color:#fca5a5;" ${state.isSyncing ? 'disabled' : ''}>
+                                    <span><strong>以本机为准 · 清理云端</strong></span>
+                                    <span style="font-size:11px;opacity:0.8;">我刚在这台设备删了东西</span>
+                                </button>
+                                <button type="button" class="ttcs-btn" id="ttcs-mirror-pull" style="justify-content:space-between;border-color:rgba(245,166,35,0.45);color:#fde68a;" ${state.isSyncing ? 'disabled' : ''}>
+                                    <span><strong>以云端为准 · 清理本机</strong></span>
+                                    <span style="font-size:11px;opacity:0.8;">我在另一台设备删了东西</span>
+                                </button>
+                            </div>
+                        ` : `
+                            <div class="ttcs-muted" style="color:#f7bc54;">当前配对未开启删除权限（mirror_delete）。如需使用，请在服务端执行 <code>tt-sync pair open --rw --mirror</code>，并在「服务器」页解绑后重新绑定。</div>
+                        `}
+                    </div>
+                `;
+            })() : ''}
+
+            ${state.activeSpecialPanel === 'rollback' ? `
+                <div class="ttcs-card" style="margin-top:2px;border-color: rgba(96,165,250,0.35); background: rgba(59,130,246,0.06);">
+                    <div class="ttcs-section-title" style="color:#bfdbfe;">
+                        <span>云端历史版本回退</span>
+                        <button type="button" class="ttcs-btn" id="ttcs-special-close" style="padding:2px 8px;font-size:11px;">收起</button>
+                    </div>
+                    <div class="ttcs-muted">
+                        历史版本保存在服务端的外置版本库（<code>~/tt-sync-history.git</code>）中，每次上传会自动留痕。在服务器还原单个文件后，回到这里点一次「仅拉取」即可同步回本机。
+                    </div>
+                    <div class="ttcs-muted" style="font-size:11.5px;">1. 查看最近上传历史：</div>
+                    <div class="ttcs-cmd-box">git --git-dir=~/tt-sync-history.git log -n 10 --stat --oneline</div>
+                    <div class="ttcs-muted" style="font-size:11.5px;">2. 还原指定历史版本的单个文件：</div>
+                    <div class="ttcs-cmd-box">git --git-dir=~/tt-sync-history.git --work-tree=~/tt-sync/data checkout &lt;提交号&gt; -- "&lt;文件路径&gt;" &amp;&amp; touch ~/tt-sync/data/"&lt;文件路径&gt;"</div>
+                    <div class="ttcs-actions">
+                        <button type="button" class="ttcs-btn" id="ttcs-copy-log-cmd" style="font-size:11.5px;">复制查看历史命令</button>
+                        <button type="button" class="ttcs-btn" id="ttcs-copy-restore-cmd" style="font-size:11.5px;">复制还原命令模板</button>
+                    </div>
+                </div>
+            ` : ''}
         </div>
     `;
 }
@@ -1733,15 +1795,45 @@ function bindPanelInteractions() {
     panelEl.querySelector('#ttcs-btn-pull')?.addEventListener('click', () => runSync('pull', '手动'));
     panelEl.querySelector('#ttcs-btn-push')?.addEventListener('click', () => runSync('push', '手动'));
     panelEl.querySelector('#ttcs-btn-mirror-toggle')?.addEventListener('click', () => {
-        state.showMirrorConfirm = !state.showMirrorConfirm;
+        state.activeSpecialPanel = state.activeSpecialPanel === 'mirror' ? '' : 'mirror';
         renderAll();
     });
-    panelEl.querySelector('#ttcs-mirror-cancel')?.addEventListener('click', () => {
-        state.showMirrorConfirm = false;
+    panelEl.querySelector('#ttcs-btn-rollback-toggle')?.addEventListener('click', () => {
+        state.activeSpecialPanel = state.activeSpecialPanel === 'rollback' ? '' : 'rollback';
+        renderAll();
+    });
+    panelEl.querySelector('#ttcs-special-close')?.addEventListener('click', () => {
+        state.activeSpecialPanel = '';
         renderAll();
     });
     panelEl.querySelector('#ttcs-mirror-push')?.addEventListener('click', () => runMirrorSync('push'));
     panelEl.querySelector('#ttcs-mirror-pull')?.addEventListener('click', () => runMirrorSync('pull'));
+
+    const copyText = async (text, label) => {
+        try {
+            await navigator.clipboard.writeText(text);
+            showToast(`已复制${label}`);
+        } catch {
+            showToast('复制失败，请手动选中命令复制');
+        }
+    };
+    panelEl.querySelector('#ttcs-copy-log-cmd')?.addEventListener('click', () => {
+        copyText('git --git-dir=~/tt-sync-history.git log -n 10 --stat --oneline', '查看历史命令');
+    });
+    panelEl.querySelector('#ttcs-copy-restore-cmd')?.addEventListener('click', () => {
+        copyText('git --git-dir=~/tt-sync-history.git --work-tree=~/tt-sync/data checkout <提交号> -- "<文件路径>" && touch ~/tt-sync/data/"<文件路径>"', '还原命令模板');
+    });
+
+    panelEl.querySelectorAll('[data-debounce-sec]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const sec = Number(btn.getAttribute('data-debounce-sec'));
+            if (sec > 0) {
+                state.config.autoPushDebounceSec = sec;
+                saveConfig();
+                renderAll();
+            }
+        });
+    });
 
     panelEl.querySelector('#ttcs-unpair-ask')?.addEventListener('click', () => {
         const srv = getSelectedServer();
