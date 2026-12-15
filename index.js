@@ -1346,7 +1346,7 @@ function renderSyncTab(server) {
             </button>
             <button type="button" class="ttcs-btn" id="ttcs-btn-pull" ${state.isSyncing ? 'disabled' : ''}>仅拉取</button>
             <button type="button" class="ttcs-btn" id="ttcs-btn-push" ${state.isSyncing ? 'disabled' : ''}>仅上传</button>
-            <button type="button" class="ttcs-btn" id="ttcs-btn-mirror-toggle" title="将删除的整份会话、角色卡或世界书同步删除" ${state.isSyncing ? 'disabled' : ''}>同步删除</button>
+            <button type="button" class="ttcs-btn" id="ttcs-btn-mirror-toggle" title="彻底清理已删除的整份会话、角色卡或世界书" ${state.isSyncing ? 'disabled' : ''}>清理已删</button>
         </div>
 
         ${state.showMirrorConfirm ? (() => {
@@ -1359,20 +1359,26 @@ function renderSyncTab(server) {
             return `
                 <div class="ttcs-card" style="border-color: rgba(255,77,79,0.42); background: rgba(255,77,79,0.07);">
                     <div class="ttcs-section-title" style="color:#fca5a5;">
-                        <span>确认同步删除（镜像清理）</span>
+                        <span>彻底清理已删文件</span>
                         <button type="button" class="ttcs-btn" id="ttcs-mirror-cancel" style="padding:2px 8px;font-size:11px;">取消</button>
                     </div>
                     <div class="ttcs-muted">
-                        <div>作用范围（当前已选 ${activeIds.length} 项）：<strong>${escapeHtml(scopePreview || '未勾选')}</strong></div>
-                        <div style="margin-top:4px;">仅在删除整份会话、角色卡或世界书文件时需要此操作；修改条目或删单条世界书条目用日常同步即可。</div>
+                        <div>平时同步为防误删，不会自动移除另一端已删掉的整份聊天、角色卡或世界书。</div>
+                        <div style="margin-top:4px;">当前作用范围（${activeIds.length} 项）：<strong>${escapeHtml(scopePreview || '未勾选')}</strong></div>
                     </div>
                     ${hasPerm ? `
-                        <div class="ttcs-actions">
-                            <button type="button" class="ttcs-btn" id="ttcs-mirror-push" style="border-color:rgba(255,77,79,0.45);color:#fca5a5;" ${state.isSyncing ? 'disabled' : ''}>把本机删除同步到云端</button>
-                            <button type="button" class="ttcs-btn" id="ttcs-mirror-pull" style="border-color:rgba(245,166,35,0.45);color:#fde68a;" ${state.isSyncing ? 'disabled' : ''}>按云端清理本机已删文件</button>
+                        <div style="display:flex;flex-direction:column;gap:7px;">
+                            <button type="button" class="ttcs-btn" id="ttcs-mirror-push" style="justify-content:space-between;border-color:rgba(255,77,79,0.45);color:#fca5a5;" ${state.isSyncing ? 'disabled' : ''}>
+                                <span><strong>以本机为准 · 清理云端</strong></span>
+                                <span style="font-size:11px;opacity:0.8;">我刚在这台设备删了东西</span>
+                            </button>
+                            <button type="button" class="ttcs-btn" id="ttcs-mirror-pull" style="justify-content:space-between;border-color:rgba(245,166,35,0.45);color:#fde68a;" ${state.isSyncing ? 'disabled' : ''}>
+                                <span><strong>以云端为准 · 清理本机</strong></span>
+                                <span style="font-size:11px;opacity:0.8;">我在另一台设备删了东西</span>
+                            </button>
                         </div>
                     ` : `
-                        <div class="ttcs-muted" style="color:#f7bc54;">当前配对未开启镜像删除权限（mirror_delete）。如需使用，请在服务端执行 <code>tt-sync pair open --rw --mirror</code>，并在「服务器」页解绑后重新绑定。</div>
+                        <div class="ttcs-muted" style="color:#f7bc54;">当前配对未开启删除权限（mirror_delete）。如需使用，请在服务端执行 <code>tt-sync pair open --rw --mirror</code>，并在「服务器」页解绑后重新绑定。</div>
                     `}
                 </div>
             `;
