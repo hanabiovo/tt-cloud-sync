@@ -514,6 +514,9 @@ function suppressMatchingNativePopups() {
         if (isNativeSyncProgressElement(el)) {
             const root = findModalRoot(el);
             root.classList.add('ttcs-suppressed-popup');
+            if (typeof root.close === 'function' && root.open) {
+                try { root.close(); } catch { /* ignore */ }
+            }
         }
     });
 }
