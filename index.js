@@ -1,8 +1,9 @@
-// TT Cloud Sync (tt-cloud-sync) v0.2.0
+// TT Cloud Sync (tt-cloud-sync) v0.8.0
 // Single-source-of-truth cloud sync frontend extension for TauriTavern (powered by TT-Sync).
 
 const STORAGE_CONFIG_KEY = 'tt_cloud_sync_config_v1';
 const STORAGE_LOGS_KEY = 'tt_cloud_sync_logs_v1';
+const STORAGE_DIRTY_KEY = 'tt_cloud_sync_dirty_v1';
 const MAX_LOGS = 10;
 const FOCUS_PULL_COOLDOWN_MS = 20_000;
 const FOCUS_NETWORK_WAKE_DELAY_MS = 1_800;
@@ -146,6 +147,8 @@ const DEFAULT_CONFIG = {
     historyApiToken: '',
 };
 
+const initialDirty = loadDirtyState();
+
 const state = {
     config: loadConfig(),
     logs: loadLogs(),
@@ -157,10 +160,13 @@ const state = {
     isGenerating: false,
     pendingAutoPush: false,
     pendingAutoPull: false,
-    localDirtyCount: 0,
-    localDirtyLabels: new Set(),
-    offlineDirtyGuard: false,
+    localEditSeq: initialDirty.localEditSeq,
+    uploadedEditSeq: initialDirty.uploadedEditSeq,
+    localDirtyLabels: new Set(initialDirty.localDirtyLabels),
+    offlineDirtyGuard: initialDirty.offlineDirtyGuard,
     activeSpecialPanel: '', // '' | 'mirror' | 'rollback'
+    mirrorScopeMode: 'chat', // 'chat' | 'selected'
+    confirmMirrorDirection: '', // '' | 'push' | 'pull'
     confirmUnpairServerId: '',
     historyLoading: false,
     historyError: '',
@@ -170,6 +176,7 @@ const state = {
     restoringKey: '',
     lastFocusPullAt: 0,
     pushDebounceTimer: null,
+    retryTimer: null,
     activeDirection: null,
     activePaths: new Set(),
     progress: null,
@@ -275,6 +282,45 @@ function loadConfig() {
     } catch {
         return { ...DEFAULT_CONFIG };
     }
+}
+
+function loadDirtyState() {
+    try {
+        const raw = localStorage.getItem(STORAGE_DIRTY_KEY);
+        if (!raw) {
+            return { localEditSeq: 0, uploadedEditSeq: 0, localDirtyLabels: [], offlineDirtyGuard: false };
+        }
+        const p = JSON.parse(raw);
+        return {
+            localEditSeq: Number(p.localEditSeq || 0),
+            uploadedEditSeq: Number(p.uploadedEditSeq || 0),
+            localDirtyLabels: Array.isArray(p.localDirtyLabels) ? p.localDirtyLabels.slice(0, 10) : [],
+            offlineDirtyGuard: Boolean(p.offlineDirtyGuard),
+        };
+    } catch {
+        return { localEditSeq: 0, uploadedEditSeq: 0, localDirtyLabels: [], offlineDirtyGuard: false };
+    }
+}
+
+function saveDirtyState() {
+    try {
+        localStorage.setItem(STORAGE_DIRTY_KEY, JSON.stringify({
+            localEditSeq: state.localEditSeq,
+            uploadedEditSeq: state.uploadedEditSeq,
+            localDirtyLabels: Array.from(state.localDirtyLabels).slice(0, 10),
+            offlineDirtyGuard: state.offlineDirtyGuard,
+        }));
+    } catch {
+        // ignore
+    }
+}
+
+function getPendingDirtyCount() {
+    return Math.max(0, state.localEditSeq - state.uploadedEditSeq);
+}
+
+function hasUnpushedEdits() {
+    return state.localEditSeq > state.uploadedEditSeq;
 }
 
 function saveConfig() {
@@ -465,18 +511,52 @@ function detectActivePreset(selectedSet) {
 
 function getSelectedServer() {
     if (!state.servers.length) return null;
-    return state.servers.find((s) => s.server_device_id === state.config.selectedServerId) || state.servers[0];
+    if (state.config.selectedServerId) {
+        return state.servers.find((s) => s.server_device_id === state.config.selectedServerId) || null;
+    }
+    return state.servers.length === 1 ? state.servers[0] : null;
 }
 
-function buildSyncOptions() {
+function buildSyncOptions(overrideDatasetIds = null) {
+    const datasetIds = Array.isArray(overrideDatasetIds) && overrideDatasetIds.length > 0
+        ? overrideDatasetIds
+        : getEffectiveDatasetIds();
     return {
         selection: {
             policy_version: state.catalog?.policy_version || state.config.datasetPolicyVersion || 1,
-            dataset_ids: getEffectiveDatasetIds(),
+            dataset_ids: datasetIds,
         },
         overwrite_policy: 'prefer-newer',
         require_bundle_zstd: false,
     };
+}
+
+function inferDatasetIdFromPath(relPath) {
+    const p = String(relPath || '');
+    if (p.startsWith('default-user/chats/')) return 'chat.character.history';
+    if (p.startsWith('default-user/group chats/')) return 'chat.group.history';
+    if (p.startsWith('default-user/groups/')) return 'chat.group.metadata';
+    if (p.startsWith('default-user/characters/')) return 'character.cards';
+    if (p.startsWith('default-user/User Avatars/') || p === 'default-user/settings/persona-state.json') return 'character.avatars';
+    if (p.startsWith('default-user/worlds/')) return 'world.info';
+    if (p.startsWith('default-user/OpenAI Settings/')) return 'preset.openai';
+    if (p.startsWith('default-user/NovelAI Settings/')) return 'preset.novelai';
+    if (p.startsWith('default-user/TextGen Settings/')) return 'preset.textgen';
+    if (p.startsWith('default-user/KoboldAI Settings/')) return 'preset.kobold';
+    if (p.startsWith('default-user/instruct/')) return 'prompt.instruct';
+    if (p.startsWith('default-user/context/')) return 'prompt.context';
+    if (p.startsWith('default-user/sysprompt/')) return 'prompt.sysprompt';
+    if (p.startsWith('default-user/reasoning/')) return 'prompt.reasoning';
+    if (p.startsWith('default-user/QuickReplies/')) return 'quick.replies';
+    if (p.startsWith('default-user/themes/')) return 'ui.themes';
+    if (p.startsWith('default-user/movingUI/')) return 'ui.moving';
+    if (p === 'default-user/settings/appearance.json' || p === 'default-user/settings/dynamic-theme.json') return 'settings.appearance';
+    if (p === 'default-user/settings/presets.json') return 'settings.presets';
+    if (p === 'default-user/settings/layout.json') return 'settings.layout';
+    if (p === 'default-user/settings.json' || p === 'default-user/tauritavern-settings.json' || p === 'default-user/image-metadata.json') return 'settings.core';
+    if (p.startsWith('default-user/user/files/')) return 'user.files';
+    if (p.startsWith('default-user/user/workflows/')) return 'user.workflows';
+    return null;
 }
 
 // -------------------- Server & Catalog Loading --------------------
@@ -510,13 +590,30 @@ async function refreshServerAndCatalog() {
         }
 
         if (state.servers.length > 0) {
-            if (!state.servers.some((s) => s.server_device_id === state.config.selectedServerId)) {
-                state.config.selectedServerId = state.servers[0].server_device_id;
-                saveConfig();
+            const exists = state.servers.some((s) => s.server_device_id === state.config.selectedServerId);
+            if (!exists) {
+                if (state.servers.length === 1) {
+                    state.config.selectedServerId = state.servers[0].server_device_id;
+                    saveConfig();
+                } else {
+                    state.config.selectedServerId = '';
+                    saveConfig();
+                }
             }
             if (!state.isSyncing) {
-                state.statusTone = state.localDirtyCount > 0 ? 'pending' : 'idle';
-                state.statusText = state.localDirtyCount > 0 ? '待同步' : '已连接';
+                if (!getSelectedServer()) {
+                    state.statusTone = 'pending';
+                    state.statusText = '待选服';
+                } else if (state.offlineDirtyGuard) {
+                    state.statusTone = 'pending';
+                    state.statusText = '待确认';
+                } else if (hasUnpushedEdits()) {
+                    state.statusTone = 'pending';
+                    state.statusText = '待上传';
+                } else {
+                    state.statusTone = 'idle';
+                    state.statusText = '已连接';
+                }
             }
         } else {
             state.activeTab = 'server';
@@ -603,7 +700,7 @@ function stopSuppressingNativeProgressPopup() {
 
 // -------------------- Core Sync Engine --------------------
 
-async function runSingleOperation(direction, server, mode = 'Incremental') {
+async function runSingleOperation(direction, server, mode = 'Incremental', overrideDatasetIds = null) {
     state.activeDirection = direction;
     state.activePaths = new Set();
     state.progress = {
@@ -621,7 +718,7 @@ async function runSingleOperation(direction, server, mode = 'Incremental') {
     const report = await tauriInvoke(command, {
         server_device_id: server.server_device_id,
         mode,
-        options: buildSyncOptions(),
+        options: buildSyncOptions(overrideDatasetIds),
     });
 
     return { report, files: Array.from(state.activePaths) };
@@ -730,6 +827,14 @@ function isTransientSyncError(rawMessage) {
         || lower.includes('network');
 }
 
+function getMirrorTargetDatasetIds() {
+    const supportedSet = new Set(getSupportedDatasetIds());
+    if (state.mirrorScopeMode === 'chat') {
+        return CHAT_ONLY_PRESET_IDS.filter((id) => supportedSet.has(id));
+    }
+    return getEffectiveDatasetIds();
+}
+
 async function runMirrorSync(direction) {
     if (!state.tauriAvailable) {
         showToast('当前不在 TauriTavern 环境中');
@@ -741,16 +846,27 @@ async function runMirrorSync(direction) {
         showToast('当前服务器未开启镜像删除权限');
         return;
     }
+    if (direction === 'push' && !server.last_sync_ms) {
+        showToast('新设备尚未完成过首次同步，已禁止以本机为准清理云端');
+        return;
+    }
+    if (state.isGenerating) {
+        showToast('AI 正在生成回复，请等生成结束后再执行清理');
+        return;
+    }
     if (state.isSyncing) {
         showToast('同步正在进行中，请稍候');
         return;
     }
-    if (getEffectiveDatasetIds().length === 0) {
+    const targetIds = getMirrorTargetDatasetIds();
+    if (targetIds.length === 0) {
         showToast('请先在「范围」中至少勾选一项要清理的数据');
         return;
     }
 
+    const pushStartSeq = state.localEditSeq;
     state.activeSpecialPanel = '';
+    state.confirmMirrorDirection = '';
     state.isSyncing = true;
     state.lastError = '';
     state.lastSyncBanner = null;
@@ -760,16 +876,19 @@ async function runMirrorSync(direction) {
     renderAll();
 
     try {
-        const { report, files } = await runSingleOperation(direction, server, 'Mirror');
+        const { report, files } = await runSingleOperation(direction, server, 'Mirror', targetIds);
         const res = summarizeReport(direction, report, files, '手动清理', 'Mirror');
         if (!res.ok) {
             throw new Error(res.safetyNote ? `${res.error}（${res.safetyNote}）` : res.error);
         }
 
         if (direction === 'push') {
-            state.localDirtyCount = 0;
-            state.localDirtyLabels.clear();
-            state.offlineDirtyGuard = false;
+            state.uploadedEditSeq = Math.max(state.uploadedEditSeq, pushStartSeq);
+            if (!hasUnpushedEdits()) {
+                state.localDirtyLabels.clear();
+                state.offlineDirtyGuard = false;
+            }
+            saveDirtyState();
         }
 
         state.statusTone = 'idle';
@@ -900,7 +1019,8 @@ async function restoreCloudHistoryFile(commitHash, relPath) {
         }
         showToast('云端已还原该文件，正在拉回本机...');
         state.restoringKey = '';
-        await runSync('pull', '手动');
+        const inferredDataset = inferDatasetIdFromPath(relPath);
+        await runSync('pull', '手动', 0, inferredDataset ? [inferredDataset] : null);
         await fetchCloudHistory();
     } catch (err) {
         state.restoringKey = '';
@@ -909,7 +1029,7 @@ async function restoreCloudHistoryFile(commitHash, relPath) {
     }
 }
 
-async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 0) {
+async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 0, overrideDatasetIds = null) {
     const isManual = triggerLabel === '手动';
     if (!state.tauriAvailable) {
         if (isManual) showToast('当前不在 TauriTavern 环境中');
@@ -920,15 +1040,23 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
         if (isManual) {
             state.activeTab = 'server';
             state.panelOpen = true;
+            showToast(state.servers.length > 1 ? '请先在「服务器」页选择目标服务器' : '请先绑定云端服务器');
             renderAll();
         }
+        return;
+    }
+    if (state.isGenerating) {
+        if (isManual) showToast('AI 正在生成回复，请等生成完成后再同步');
         return;
     }
     if (state.isSyncing) {
         if (isManual) showToast('同步正在进行中，请稍候');
         return;
     }
-    if (getEffectiveDatasetIds().length === 0) {
+    const effectiveIds = Array.isArray(overrideDatasetIds) && overrideDatasetIds.length > 0
+        ? overrideDatasetIds
+        : getEffectiveDatasetIds();
+    if (effectiveIds.length === 0) {
         if (isManual) {
             showToast('请先在「范围」中至少勾选一项要同步的数据');
             state.activeTab = 'scope';
@@ -952,7 +1080,7 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
         let pushedFilesTotal = 0;
 
         if (action === 'pull' || action === 'both') {
-            const { report, files } = await runSingleOperation('pull', server);
+            const { report, files } = await runSingleOperation('pull', server, 'Incremental', effectiveIds);
             const res = summarizeReport('pull', report, files, triggerLabel);
             if (!res.ok) {
                 throw new Error(res.safetyNote ? `${res.error}（${res.safetyNote}）` : res.error);
@@ -962,19 +1090,23 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
         }
 
         if (action === 'push' || action === 'both') {
-            const { report, files } = await runSingleOperation('push', server);
+            const pushStartSeq = state.localEditSeq;
+            const { report, files } = await runSingleOperation('push', server, 'Incremental', effectiveIds);
             const res = summarizeReport('push', report, files, triggerLabel);
             if (!res.ok) {
                 throw new Error(res.safetyNote ? `${res.error}（${res.safetyNote}）` : res.error);
             }
             pushedFilesTotal = res.filesTotal;
-            state.localDirtyCount = 0;
-            state.localDirtyLabels.clear();
-            state.offlineDirtyGuard = false;
+            state.uploadedEditSeq = Math.max(state.uploadedEditSeq, pushStartSeq);
+            if (!hasUnpushedEdits()) {
+                state.localDirtyLabels.clear();
+                state.offlineDirtyGuard = false;
+            }
+            saveDirtyState();
         }
 
-        state.statusTone = 'idle';
-        state.statusText = '已同步';
+        state.statusTone = hasUnpushedEdits() ? 'pending' : 'idle';
+        state.statusText = hasUnpushedEdits() ? '待上传' : '已同步';
         const nowMs = Date.now();
         if (action === 'pull') {
             state.lastSyncBanner = {
@@ -1013,27 +1145,30 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
         const rawMsg = String(err?.message || err);
         const msg = translateSyncError(rawMsg);
 
-        // Silent single retry for transient background errors (e.g. mobile network waking up or busy)
-        if (!isManual && retryAttempt < 1 && isTransientSyncError(rawMsg)) {
+        // Silent single retry for transient background errors (re-checking guards before retry)
+        if (!isManual && retryAttempt < 1 && isTransientSyncError(rawMsg) && state.config.autoSyncEnabled) {
             state.isSyncing = false;
             state.activeDirection = null;
             state.progress = null;
             state.statusTone = 'pending';
             state.statusText = '重连中';
             renderAll();
-            setTimeout(() => {
-                if (!state.isGenerating && !state.isSyncing) {
-                    runSync(action, triggerLabel, retryAttempt + 1);
-                }
+            if (state.retryTimer) clearTimeout(state.retryTimer);
+            state.retryTimer = setTimeout(() => {
+                state.retryTimer = null;
+                if (!state.config.autoSyncEnabled || state.isGenerating || state.isSyncing) return;
+                if (action === 'pull' && (state.offlineDirtyGuard || hasUnpushedEdits())) return;
+                runSync(action, triggerLabel, retryAttempt + 1, overrideDatasetIds);
             }, AUTO_RETRY_DELAY_MS);
             return;
         }
 
         if (!isManual && isTransientSyncError(rawMsg)) {
             state.statusTone = 'pending';
-            state.statusText = state.localDirtyCount > 0 ? '待确认' : '待重连';
-            if (state.localDirtyCount > 0) {
+            state.statusText = hasUnpushedEdits() ? '待确认' : '待重连';
+            if (hasUnpushedEdits()) {
                 state.offlineDirtyGuard = true;
+                saveDirtyState();
             }
         } else {
             state.statusTone = 'error';
@@ -1054,19 +1189,51 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
         state.progress = null;
         stopSuppressingNativeProgressPopup();
         renderAll();
+
+        // Drain queued auto-push or edits created while sync was in-flight
+        const needFollowUpPush = state.pendingAutoPush
+            || (hasUnpushedEdits() && state.config.autoSyncEnabled && state.config.autoPushAfterChat && !state.offlineDirtyGuard);
+        if (needFollowUpPush && state.config.autoSyncEnabled && state.config.autoPushAfterChat && !state.isGenerating && !state.offlineDirtyGuard) {
+            state.pendingAutoPush = false;
+            if (state.pushDebounceTimer) clearTimeout(state.pushDebounceTimer);
+            state.pushDebounceTimer = setTimeout(() => {
+                state.pushDebounceTimer = null;
+                if (state.config.autoSyncEnabled && state.config.autoPushAfterChat && !state.isGenerating && !state.isSyncing && hasUnpushedEdits()) {
+                    runSync('push', '自动');
+                }
+            }, 2000);
+        }
     }
 }
 
 // -------------------- Auto-Sync Triggers --------------------
 
-function scheduleAutoPush() {
-    state.localDirtyCount += 1;
-    const label = getCurrentChatLabel();
-    if (label) state.localDirtyLabels.add(label);
+function clearAutoTimers() {
+    if (state.pushDebounceTimer) {
+        clearTimeout(state.pushDebounceTimer);
+        state.pushDebounceTimer = null;
+    }
+    if (state.focusPullTimer) {
+        clearTimeout(state.focusPullTimer);
+        state.focusPullTimer = null;
+    }
+    if (state.retryTimer) {
+        clearTimeout(state.retryTimer);
+        state.retryTimer = null;
+    }
+    state.pendingAutoPush = false;
+    state.pendingAutoPull = false;
+}
 
-    if (!state.isSyncing && state.servers.length > 0) {
+function scheduleAutoPush(customLabel = '') {
+    state.localEditSeq += 1;
+    const label = customLabel || getCurrentChatLabel();
+    if (label) state.localDirtyLabels.add(label);
+    saveDirtyState();
+
+    if (!state.isSyncing && getSelectedServer()) {
         state.statusTone = 'pending';
-        state.statusText = '待上传';
+        state.statusText = state.offlineDirtyGuard ? '待确认' : '待上传';
         renderPillOnly();
     }
 
@@ -1077,6 +1244,7 @@ function scheduleAutoPush() {
     const delayMs = Math.max(5, Number(state.config.autoPushDebounceSec || 15)) * 1000;
     state.pushDebounceTimer = setTimeout(() => {
         state.pushDebounceTimer = null;
+        if (!state.config.autoSyncEnabled || !state.config.autoPushAfterChat) return;
         if (state.isGenerating || state.isSyncing) {
             state.pendingAutoPush = true;
             return;
@@ -1088,7 +1256,7 @@ function scheduleAutoPush() {
 function triggerAutoPull(reason) {
     if (!state.config.autoSyncEnabled || !getSelectedServer()) return;
     // Never silently pull over unpushed offline/dirty local edits
-    if (state.offlineDirtyGuard || state.localDirtyCount > 0) return;
+    if (state.offlineDirtyGuard || hasUnpushedEdits()) return;
     if (state.isGenerating) {
         state.pendingAutoPull = true;
         return;
@@ -1111,7 +1279,9 @@ function bindSillyTavernEvents() {
                 triggerAutoPull('自动');
             } else if (state.pendingAutoPush) {
                 state.pendingAutoPush = false;
-                runSync('push', '自动');
+                if (state.config.autoSyncEnabled && state.config.autoPushAfterChat && !state.offlineDirtyGuard) {
+                    runSync('push', '自动');
+                }
             }
         };
 
@@ -1119,7 +1289,7 @@ function bindSillyTavernEvents() {
         if (eventTypes.GENERATION_ENDED) eventSource.on(eventTypes.GENERATION_ENDED, onGenEnd);
         if (eventTypes.GENERATION_STOPPED) eventSource.on(eventTypes.GENERATION_STOPPED, onGenEnd);
 
-        const dirtyEvents = [
+        const chatDirtyEvents = [
             eventTypes.MESSAGE_RECEIVED,
             eventTypes.MESSAGE_SENT,
             eventTypes.MESSAGE_EDITED,
@@ -1127,8 +1297,18 @@ function bindSillyTavernEvents() {
             eventTypes.MESSAGE_SWIPED,
         ].filter(Boolean);
 
-        for (const ev of dirtyEvents) {
+        for (const ev of chatDirtyEvents) {
             eventSource.on(ev, () => scheduleAutoPush());
+        }
+
+        if (eventTypes.WORLDINFO_UPDATED) {
+            eventSource.on(eventTypes.WORLDINFO_UPDATED, () => scheduleAutoPush('世界书'));
+        }
+        if (eventTypes.CHARACTER_EDITED) {
+            eventSource.on(eventTypes.CHARACTER_EDITED, () => scheduleAutoPush('角色卡'));
+        }
+        if (eventTypes.SETTINGS_UPDATED) {
+            eventSource.on(eventTypes.SETTINGS_UPDATED, () => scheduleAutoPush('设置'));
         }
     }
 
@@ -1140,7 +1320,7 @@ function bindSillyTavernEvents() {
                 if (state.focusPullTimer) clearTimeout(state.focusPullTimer);
                 state.focusPullTimer = setTimeout(() => {
                     state.focusPullTimer = null;
-                    if (document.visibilityState === 'visible') {
+                    if (document.visibilityState === 'visible' && state.config.autoSyncEnabled && state.config.autoPullOnFocus) {
                         triggerAutoPull('切回前台');
                     }
                 }, FOCUS_NETWORK_WAKE_DELAY_MS);
@@ -1150,9 +1330,10 @@ function bindSillyTavernEvents() {
 
     window.addEventListener('online', () => {
         if (!state.config.autoSyncEnabled || state.isSyncing) return;
-        if (state.localDirtyCount > 0) {
+        if (hasUnpushedEdits()) {
             // Pause silent pull so offline edits are never unexpectedly overwritten
             state.offlineDirtyGuard = true;
+            saveDirtyState();
             state.statusTone = 'pending';
             state.statusText = '待确认';
             renderAll();
@@ -1377,12 +1558,13 @@ function renderProgressOnly() {
 
 function renderSyncTab(server) {
     if (!server) {
+        const multiNeedSelect = state.servers.length > 1;
         return `
             <div class="ttcs-card">
-                <div class="ttcs-section-title">尚未绑定云端中心</div>
-                <div class="ttcs-muted">先切换到「服务器」标签页粘贴 TT-Sync 邀请链接完成绑定，即可开启单一数据源同步。</div>
+                <div class="ttcs-section-title">${multiNeedSelect ? '请重新选择目标服务器' : '尚未绑定云端中心'}</div>
+                <div class="ttcs-muted">${multiNeedSelect ? '之前选中的服务器已不在列表中，为避免同步到错误目标，请前往「服务器」页手动重新选择。' : '先切换到「服务器」标签页粘贴 TT-Sync 邀请链接完成绑定，即可开启单一数据源同步。'}</div>
                 <div class="ttcs-actions">
-                    <button type="button" class="ttcs-btn ttcs-btn-primary" id="ttcs-go-server-tab">去绑定服务器</button>
+                    <button type="button" class="ttcs-btn ttcs-btn-primary" id="ttcs-go-server-tab">${multiNeedSelect ? '去选择服务器' : '去绑定服务器'}</button>
                 </div>
             </div>
         `;
@@ -1393,9 +1575,10 @@ function renderSyncTab(server) {
     const totalCount = getSupportedDatasetIds().length;
     const hasExtensionDatasets = activeIds.some((id) => id.startsWith('extensions.'));
     const isFirstTimeSync = !server.last_sync_ms;
+    const pendingDirty = getPendingDirtyCount();
     const dirtyLabels = Array.from(state.localDirtyLabels);
-    const dirtyHint = state.localDirtyCount > 0
-        ? `本机自上次同步后有 ${state.localDirtyCount} 次聊天变动${dirtyLabels.length ? `（${dirtyLabels.slice(0, 3).join('、')}）` : ''}`
+    const dirtyHint = pendingDirty > 0
+        ? `本机自上次同步后有 ${pendingDirty} 次本地变动${dirtyLabels.length ? `（${dirtyLabels.slice(0, 3).join('、')}）` : ''}`
         : '本机暂无未同步的新改动';
 
     return `
@@ -1530,33 +1713,55 @@ function renderSyncTab(server) {
 
             ${state.activeSpecialPanel === 'mirror' ? (() => {
                 const labelMap = new Map(DATASET_GROUPS.flatMap((g) => g.items.map((i) => [i.id, i.label])));
-                const scopeNames = activeIds.map((id) => labelMap.get(id) || id);
+                const targetIds = getMirrorTargetDatasetIds();
+                const scopeNames = targetIds.map((id) => labelMap.get(id) || id);
                 const scopePreview = scopeNames.length <= 6
                     ? scopeNames.join('、')
                     : `${scopeNames.slice(0, 6).join('、')} 等 ${scopeNames.length} 项`;
                 const hasPerm = Boolean(server.permissions?.mirror_delete);
+                const isNeverSynced = !server.last_sync_ms;
                 return `
                     <div class="ttcs-card" style="margin-top:2px;border-color: rgba(255,77,79,0.38); background: rgba(255,77,79,0.06);">
                         <div class="ttcs-section-title" style="color:#fca5a5;">
                             <span>彻底清理已删文件</span>
                             <button type="button" class="ttcs-btn" id="ttcs-special-close" style="padding:2px 8px;font-size:11px;">收起</button>
                         </div>
-                        <div class="ttcs-muted">
-                            <div>平时同步为防误删，不会自动移除另一端已删掉的整份聊天、角色卡或世界书。</div>
-                            <div style="margin-top:4px;">当前作用范围（${activeIds.length} 项）：<strong>${escapeHtml(scopePreview || '未勾选')}</strong></div>
+                        <div class="ttcs-preset-bar">
+                            <button type="button" class="ttcs-preset-pill ${state.mirrorScopeMode === 'chat' ? 'is-active' : ''}" data-mirror-scope="chat">仅清理聊天（推荐）</button>
+                            <button type="button" class="ttcs-preset-pill ${state.mirrorScopeMode === 'selected' ? 'is-active' : ''}" data-mirror-scope="selected">按当前勾选范围 (${activeIds.length})</button>
                         </div>
-                        ${hasPerm ? `
+                        <div class="ttcs-muted">
+                            <div>本次清理范围（${targetIds.length} 项）：<strong>${escapeHtml(scopePreview || '未勾选')}</strong></div>
+                            ${state.mirrorScopeMode === 'selected' ? `
+                                <div style="margin-top:4px;color:#fca5a5;">高风险提示：当前包含非聊天数据（如角色卡/图片），请确认本机数据完整无缺失，切勿用未对齐设备覆盖云端。</div>
+                            ` : `
+                                <div style="margin-top:4px;">默认仅作用于聊天记录（云端版本库已留痕，不触碰角色卡与图片）。</div>
+                            `}
+                        </div>
+                        ${hasPerm ? (state.confirmMirrorDirection ? `
+                            <div class="ttcs-card" style="border-color:rgba(255,77,79,0.6);background:rgba(255,77,79,0.12);padding:9px 10px;">
+                                <div style="font-size:12px;color:#fecaca;font-weight:600;">
+                                    ${state.confirmMirrorDirection === 'push'
+                                        ? `二次确认：将以本机为准，永久删除云端中「${escapeHtml(scopePreview)}」里本机不存在的文件。`
+                                        : `二次确认：将以云端为准，永久删除本机中「${escapeHtml(scopePreview)}」里云端不存在的文件。`}
+                                </div>
+                                <div class="ttcs-actions" style="margin-top:4px;">
+                                    <button type="button" class="ttcs-btn" id="ttcs-mirror-back" style="font-size:11.5px;">返回</button>
+                                    <button type="button" class="ttcs-btn" id="ttcs-mirror-do" style="flex:1;background:#dc2626;border-color:#dc2626;color:#fff;font-weight:600;font-size:12px;" ${state.isSyncing ? 'disabled' : ''}>确认执行清理</button>
+                                </div>
+                            </div>
+                        ` : `
                             <div style="display:flex;flex-direction:column;gap:7px;">
-                                <button type="button" class="ttcs-btn" id="ttcs-mirror-push" style="justify-content:space-between;border-color:rgba(255,77,79,0.45);color:#fca5a5;" ${state.isSyncing ? 'disabled' : ''}>
+                                <button type="button" class="ttcs-btn" id="ttcs-mirror-push" style="justify-content:space-between;border-color:rgba(255,77,79,0.45);color:#fca5a5;" ${state.isSyncing || isNeverSynced ? 'disabled' : ''} title="${isNeverSynced ? '新设备需先完成一次常规同步后才能清理云端' : ''}">
                                     <span><strong>以本机为准 · 清理云端</strong></span>
-                                    <span style="font-size:11px;opacity:0.8;">我刚在这台设备删了东西</span>
+                                    <span style="font-size:11px;opacity:0.8;">${isNeverSynced ? '新设备首次同步前已禁用' : '我刚在这台设备删了东西'}</span>
                                 </button>
                                 <button type="button" class="ttcs-btn" id="ttcs-mirror-pull" style="justify-content:space-between;border-color:rgba(245,166,35,0.45);color:#fde68a;" ${state.isSyncing ? 'disabled' : ''}>
                                     <span><strong>以云端为准 · 清理本机</strong></span>
                                     <span style="font-size:11px;opacity:0.8;">我在另一台设备删了东西</span>
                                 </button>
                             </div>
-                        ` : `
+                        `) : `
                             <div class="ttcs-muted" style="color:#f7bc54;">当前配对未开启删除权限（mirror_delete）。如需使用，请在服务端执行 <code>tt-sync pair open --rw --mirror</code>，并在「服务器」页解绑后重新绑定。</div>
                         `}
                     </div>
@@ -1787,30 +1992,33 @@ function renderServerTab(server) {
                 <div class="ttcs-section-title">已绑定的云端服务器</div>
                 ${state.servers.length > 1 ? `
                     <select class="ttcs-select" id="ttcs-server-select">
+                        ${!server ? '<option value="" selected>-- 请选择目标服务器 --</option>' : ''}
                         ${state.servers.map((s) => `
                             <option value="${escapeHtml(s.server_device_id)}" ${s.server_device_id === server?.server_device_id ? 'selected' : ''}>
                                 ${escapeHtml(s.server_device_name)} (${escapeHtml(s.base_url)})
                             </option>
                         `).join('')}
                     </select>
-                ` : `
+                ` : server ? `
                     <div class="ttcs-row">
                         <strong>${escapeHtml(server.server_device_name || 'TT-Sync')}</strong>
                         <span class="ttcs-muted">${escapeHtml(server.base_url)}</span>
                     </div>
-                `}
-                <div class="ttcs-row ttcs-muted">
-                    <span>权限：${server.permissions?.read ? '可读' : ''}${server.permissions?.write ? ' / 可写' : ''}${server.permissions?.mirror_delete ? ' / 可镜像删' : ' / 禁删'}</span>
-                    <span title="${escapeHtml(formatTime(server.last_sync_ms))}">上次同步：${escapeHtml(formatRelativeTime(server.last_sync_ms))}</span>
-                </div>
-                <div class="ttcs-actions" style="justify-content:flex-end;">
-                    ${state.confirmUnpairServerId === server.server_device_id ? `
-                        <button type="button" class="ttcs-btn" id="ttcs-unpair-cancel" style="padding:3px 9px;font-size:11.5px;">取消</button>
-                        <button type="button" class="ttcs-btn" id="ttcs-unpair-confirm" style="padding:3px 9px;font-size:11.5px;border-color:rgba(255,77,79,0.5);color:#fca5a5;">确认解绑</button>
-                    ` : `
-                        <button type="button" class="ttcs-btn" id="ttcs-unpair-ask" style="padding:3px 9px;font-size:11.5px;opacity:0.8;">解绑此服务器</button>
-                    `}
-                </div>
+                ` : ''}
+                ${server ? `
+                    <div class="ttcs-row ttcs-muted">
+                        <span>权限：${server.permissions?.read ? '可读' : ''}${server.permissions?.write ? ' / 可写' : ''}${server.permissions?.mirror_delete ? ' / 可镜像删' : ' / 禁删'}</span>
+                        <span title="${escapeHtml(formatTime(server.last_sync_ms))}">上次同步：${escapeHtml(formatRelativeTime(server.last_sync_ms))}</span>
+                    </div>
+                    <div class="ttcs-actions" style="justify-content:flex-end;">
+                        ${state.confirmUnpairServerId === server.server_device_id ? `
+                            <button type="button" class="ttcs-btn" id="ttcs-unpair-cancel" style="padding:3px 9px;font-size:11.5px;">取消</button>
+                            <button type="button" class="ttcs-btn" id="ttcs-unpair-confirm" style="padding:3px 9px;font-size:11.5px;border-color:rgba(255,77,79,0.5);color:#fca5a5;">确认解绑</button>
+                        ` : `
+                            <button type="button" class="ttcs-btn" id="ttcs-unpair-ask" style="padding:3px 9px;font-size:11.5px;opacity:0.8;">解绑此服务器</button>
+                        `}
+                    </div>
+                ` : ''}
             </div>
         ` : ''}
 
@@ -2032,10 +2240,33 @@ function bindPanelInteractions() {
     });
     panelEl.querySelector('#ttcs-special-close')?.addEventListener('click', () => {
         state.activeSpecialPanel = '';
+        state.confirmMirrorDirection = '';
         renderAll();
     });
-    panelEl.querySelector('#ttcs-mirror-push')?.addEventListener('click', () => runMirrorSync('push'));
-    panelEl.querySelector('#ttcs-mirror-pull')?.addEventListener('click', () => runMirrorSync('pull'));
+    panelEl.querySelectorAll('[data-mirror-scope]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            state.mirrorScopeMode = btn.getAttribute('data-mirror-scope') || 'chat';
+            state.confirmMirrorDirection = '';
+            renderAll();
+        });
+    });
+    panelEl.querySelector('#ttcs-mirror-push')?.addEventListener('click', () => {
+        state.confirmMirrorDirection = 'push';
+        renderAll();
+    });
+    panelEl.querySelector('#ttcs-mirror-pull')?.addEventListener('click', () => {
+        state.confirmMirrorDirection = 'pull';
+        renderAll();
+    });
+    panelEl.querySelector('#ttcs-mirror-back')?.addEventListener('click', () => {
+        state.confirmMirrorDirection = '';
+        renderAll();
+    });
+    panelEl.querySelector('#ttcs-mirror-do')?.addEventListener('click', () => {
+        if (state.confirmMirrorDirection) {
+            runMirrorSync(state.confirmMirrorDirection);
+        }
+    });
 
     const copyText = async (text, label) => {
         try {
@@ -2082,6 +2313,9 @@ function bindPanelInteractions() {
 
     panelEl.querySelector('#ttcs-auto-master')?.addEventListener('change', (e) => {
         state.config.autoSyncEnabled = Boolean(e.target.checked);
+        if (!state.config.autoSyncEnabled) {
+            clearAutoTimers();
+        }
         saveConfig();
         renderAll();
     });
@@ -2091,10 +2325,21 @@ function bindPanelInteractions() {
     });
     panelEl.querySelector('#ttcs-auto-focus')?.addEventListener('change', (e) => {
         state.config.autoPullOnFocus = Boolean(e.target.checked);
+        if (!state.config.autoPullOnFocus && state.focusPullTimer) {
+            clearTimeout(state.focusPullTimer);
+            state.focusPullTimer = null;
+        }
         saveConfig();
     });
     panelEl.querySelector('#ttcs-auto-push')?.addEventListener('change', (e) => {
         state.config.autoPushAfterChat = Boolean(e.target.checked);
+        if (!state.config.autoPushAfterChat) {
+            if (state.pushDebounceTimer) {
+                clearTimeout(state.pushDebounceTimer);
+                state.pushDebounceTimer = null;
+            }
+            state.pendingAutoPush = false;
+        }
         saveConfig();
     });
 
