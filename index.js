@@ -157,6 +157,7 @@ const state = {
     pendingAutoPull: false,
     localDirtyCount: 0,
     localDirtyLabels: new Set(),
+    offlineDirtyGuard: false,
     lastFocusPullAt: 0,
     pushDebounceTimer: null,
     activeDirection: null,
@@ -774,6 +775,7 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
             pushedFilesTotal = res.filesTotal;
             state.localDirtyCount = 0;
             state.localDirtyLabels.clear();
+            state.offlineDirtyGuard = false;
         }
 
         state.statusTone = 'idle';
@@ -834,7 +836,10 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
 
         if (!isManual && isTransientSyncError(rawMsg)) {
             state.statusTone = 'pending';
-            state.statusText = '待重连';
+            state.statusText = state.localDirtyCount > 0 ? '待确认' : '待重连';
+            if (state.localDirtyCount > 0) {
+                state.offlineDirtyGuard = true;
+            }
         } else {
             state.statusTone = 'error';
             state.statusText = '同步失败';
@@ -887,6 +892,8 @@ function scheduleAutoPush() {
 
 function triggerAutoPull(reason) {
     if (!state.config.autoSyncEnabled || !getSelectedServer()) return;
+    // Never silently pull over unpushed offline/dirty local edits
+    if (state.offlineDirtyGuard || state.localDirtyCount > 0) return;
     if (state.isGenerating) {
         state.pendingAutoPull = true;
         return;
@@ -947,8 +954,13 @@ function bindSillyTavernEvents() {
     });
 
     window.addEventListener('online', () => {
-        if (state.config.autoSyncEnabled && state.localDirtyCount > 0 && !state.isSyncing) {
-            runSync('both', '恢复联网');
+        if (!state.config.autoSyncEnabled || state.isSyncing) return;
+        if (state.localDirtyCount > 0) {
+            // Pause silent pull so offline edits are never unexpectedly overwritten
+            state.offlineDirtyGuard = true;
+            state.statusTone = 'pending';
+            state.statusText = '待确认';
+            renderAll();
         }
     });
 }
@@ -1163,6 +1175,9 @@ function renderProgressOnly() {
             </div>
             ${p.current_path ? `<div class="ttcs-path-preview" title="${escapeHtml(p.current_path)}">${escapeHtml(p.current_path)}</div>` : ''}
         </div>
+        ${activeIds.has('secrets.api_keys') ? `
+            <div class="ttcs-muted" style="color:#f7bc54;font-size:11.5px;">提示：API 密钥在 TT-Sync 服务端硬盘上为明文存放，仅建议在个人独享 VPS 上勾选，请勿与他人共用同一实例的配对链接。</div>
+        ` : ''}
     `;
 }
 
@@ -1206,6 +1221,13 @@ function renderSyncTab(server) {
                 <span class="ttcs-tag">保留较新 · 不删档</span>
             </div>
         </div>
+
+        ${state.offlineDirtyGuard ? `
+            <div class="ttcs-card" style="border-color: rgba(245,166,35,0.45); background: rgba(245,166,35,0.09);">
+                <div class="ttcs-section-title" style="color:#f7bc54;">已暂停自动拉取（防离线覆盖）</div>
+                <div class="ttcs-muted">检测到断网/网络波动期间本机有未上传的改动，为避免恢复联网时被另一端自动覆盖，已暂停自动拉取。确认后点击「立即同步」或「仅上传」即可恢复。</div>
+            </div>
+        ` : ''}
 
         ${isFirstTimeSync ? `
             <div class="ttcs-card" style="border-color: rgba(96,165,250,0.35); background: rgba(59,130,246,0.08);">
@@ -1271,6 +1293,9 @@ function renderSyncTab(server) {
                 <div class="ttcs-muted">当前为纯手动模式，建议先手动点击「立即同步」跑通后再开启无感同步。</div>
             `}
         </div>
+        ${activeIds.has('secrets.api_keys') ? `
+            <div class="ttcs-muted" style="color:#f7bc54;font-size:11.5px;">提示：API 密钥在 TT-Sync 服务端硬盘上为明文存放，仅建议在个人独享 VPS 上勾选，请勿与他人共用同一实例的配对链接。</div>
+        ` : ''}
     `;
 }
 
@@ -1361,6 +1386,9 @@ function renderScopeTab() {
                 </div>
             `;
         }).join('')}
+        ${activeIds.has('secrets.api_keys') ? `
+            <div class="ttcs-muted" style="color:#f7bc54;font-size:11.5px;">提示：API 密钥在 TT-Sync 服务端硬盘上为明文存放，仅建议在个人独享 VPS 上勾选，请勿与他人共用同一实例的配对链接。</div>
+        ` : ''}
     `;
 }
 
@@ -1392,6 +1420,9 @@ function renderLogsTab() {
                 `).join('')}
             </div>
         `}
+        ${activeIds.has('secrets.api_keys') ? `
+            <div class="ttcs-muted" style="color:#f7bc54;font-size:11.5px;">提示：API 密钥在 TT-Sync 服务端硬盘上为明文存放，仅建议在个人独享 VPS 上勾选，请勿与他人共用同一实例的配对链接。</div>
+        ` : ''}
     `;
 }
 
@@ -1444,6 +1475,9 @@ function renderServerTab(server) {
                 <input type="checkbox" id="ttcs-show-pill" ${state.config.showFloatingPill ? 'checked' : ''} />
             </label>
         </div>
+        ${activeIds.has('secrets.api_keys') ? `
+            <div class="ttcs-muted" style="color:#f7bc54;font-size:11.5px;">提示：API 密钥在 TT-Sync 服务端硬盘上为明文存放，仅建议在个人独享 VPS 上勾选，请勿与他人共用同一实例的配对链接。</div>
+        ` : ''}
     `;
 }
 
