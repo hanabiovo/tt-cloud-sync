@@ -1,4 +1,4 @@
-// TT Cloud Sync (tt-cloud-sync) v0.9.6
+// TT Cloud Sync (tt-cloud-sync) v0.9.7
 // Single-source-of-truth cloud sync frontend extension for TauriTavern (powered by TT-Sync).
 
 const STORAGE_CONFIG_KEY = 'tt_cloud_sync_config_v1';
@@ -1093,7 +1093,7 @@ async function handlePostPullRefresh(pulledCount, pulledPaths, silent = false, p
             || (currentChatRel && lowerPaths.includes(currentChatRel.toLowerCase()))
             || (chatHint && lowerPaths.some((p) => p.includes(chatHint.toLowerCase())));
 
-        if (touchedCurrentChat && typeof ctx?.reloadCurrentChat === 'function') {
+        if (touchedCurrentChat && !state.isGenerating && !hasUnpushedEdits(CHAT_DATASETS) && typeof ctx?.reloadCurrentChat === 'function') {
             try {
                 await ctx.reloadCurrentChat();
                 if (!silent) {
@@ -1112,12 +1112,16 @@ async function handlePostPullRefresh(pulledCount, pulledPaths, silent = false, p
 
     // Non-chat updates OR incomplete path report with non-chat datasets in scope:
     // Full page reload is required so stale JS memory cannot overwrite freshly pulled disk files.
-    if (!state.isGenerating && !isUserActivelyEditing()) {
+    const safeToReload = !state.isGenerating
+        && !isUserActivelyEditing()
+        && !hasUnpushedEdits(getEffectiveDatasetIds());
+    if (safeToReload) {
         triggerSafePageReload();
         return;
     }
 
     state.needsReloadAfterPull = true;
+    clearAutoTimers();
     state.statusTone = 'pending';
     state.statusText = '待刷新';
     renderAll();
@@ -1901,6 +1905,7 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
         return;
     }
 
+    if (!isManual && state.needsReloadAfterPull) return;
     if (action !== 'pull' || isManual) state.review = null;
     state.isSyncing = true;
     state.lastError = '';
@@ -1916,6 +1921,10 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
     const jobPaths = new Set(state.dirtyChatPaths);
     let syncSucceeded = false;
     let followScope = [];
+    let pulledFilesTotal = 0;
+    let pulledPaths = [];
+    const pulledDatasetIds = new Set();
+    let partial = false;
     const ensureTarget = () => {
         if (getSelectedServer()?.server_device_id !== serverId) throw new Error('目标服务器发生变化，请重新同步');
         if (state.isGenerating) throw new Error('同步期间开始生成，本轮后续操作已暂停');
@@ -1925,9 +1934,6 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
     };
 
     try {
-        let pulledFilesTotal = 0;
-        let pulledPaths = [];
-        const pulledDatasetIds = new Set();
         let pushedFilesTotal = 0;
         const blocked = new Set();
         const hasChat = effectiveIds.some(id => CHAT_DATASETS.includes(id));
@@ -2005,7 +2011,7 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
         followScope = active.filter(id => (state.dirtyDatasets[id]?.seq || 0) > (startSeq[id] || 0));
         syncSucceeded = active.length > 0;
         const pendingEdits = hasUnpushedEdits(active);
-        const partial = blocked.size > 0 || pendingEdits;
+        partial = blocked.size > 0 || pendingEdits;
         state.statusTone = partial ? 'pending' : 'idle';
         state.statusText = blocked.size ? '同步受阻' : pendingEdits ? '待确认' : '已同步';
         const nowMs = Date.now();
@@ -2046,9 +2052,7 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
         }
         await refreshServerAndCatalog();
 
-        if (pulledFilesTotal > 0 && !state.isGenerating && !hasUnpushedEdits(CHAT_DATASETS)) {
-            await handlePostPullRefresh(pulledFilesTotal, pulledPaths, !isManual || partial, Array.from(pulledDatasetIds));
-        } else if (isManual && !partial) {
+        if (pulledFilesTotal === 0 && isManual && !partial) {
             if (pushedFilesTotal > 0) {
                 showToast(`已上传 ${pushedFilesTotal} 个更新到云端`);
             } else {
@@ -2061,7 +2065,7 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
         const transient = isTransientSyncError(err?.rawError || rawMsg);
 
         // Silent single retry ONLY for transient background errors (re-checking guards before retry)
-        if (!isManual && retryAttempt < 1 && transient && state.config.autoSyncEnabled) {
+        if (!isManual && retryAttempt < 1 && transient && state.config.autoSyncEnabled && !state.needsReloadAfterPull && pulledFilesTotal === 0) {
             state.isSyncing = false;
             state.activeDirection = null;
             state.progress = null;
@@ -2072,7 +2076,7 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
             const expectedServerId = server.server_device_id;
             state.retryTimer = setTimeout(() => {
                 state.retryTimer = null;
-                if (!state.config.autoSyncEnabled || state.isGenerating || state.isSyncing) return;
+                if (!state.config.autoSyncEnabled || state.isGenerating || state.isSyncing || state.needsReloadAfterPull) return;
                 if (getSelectedServer()?.server_device_id !== expectedServerId) return;
                 const enabled = effectiveIds.filter(id => getEffectiveDatasetIds().includes(id));
                 const remaining = action === 'pull' ? autoPullScope(enabled) : enabled;
@@ -2108,17 +2112,21 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
         state.activeDirection = null;
         state.progress = null;
         stopSuppressingNativeProgressPopup();
+
+        if (pulledFilesTotal > 0) {
+            await handlePostPullRefresh(pulledFilesTotal, pulledPaths, !isManual || partial || !syncSucceeded, Array.from(pulledDatasetIds));
+        }
         renderAll();
 
         // Only edits newer than this run can schedule a follow-up. A skipped or
         // unchanged file must never create a self-sustaining retry timer.
         if (syncSucceeded && state.config.autoSyncEnabled && state.config.autoPushAfterChat
-            && !state.offlineDirtyGuard && !state.isGenerating && !state.pushDebounceTimer) {
+            && !state.offlineDirtyGuard && !state.needsReloadAfterPull && !state.isGenerating && !state.pushDebounceTimer) {
             const newer = followScope.filter(id => hasUnpushedEdits([id]));
             if (newer.length) {
                 state.pushDebounceTimer = setTimeout(() => {
                     state.pushDebounceTimer = null;
-                    if (state.isGenerating || state.isSyncing || !state.config.autoSyncEnabled
+                    if (state.isGenerating || state.isSyncing || state.needsReloadAfterPull || !state.config.autoSyncEnabled
                         || !state.config.autoPushAfterChat || getSelectedServer()?.server_device_id !== serverId) return;
                     const ids = newer.filter(id => getEffectiveDatasetIds().includes(id) && hasUnpushedEdits([id]));
                     if (ids.length) runSync('push', '自动', 0, ids);
