@@ -1,4 +1,4 @@
-// TT Cloud Sync (tt-cloud-sync) v0.9.5
+// TT Cloud Sync (tt-cloud-sync) v0.9.6
 // Single-source-of-truth cloud sync frontend extension for TauriTavern (powered by TT-Sync).
 
 const STORAGE_CONFIG_KEY = 'tt_cloud_sync_config_v1';
@@ -6,6 +6,8 @@ const STORAGE_LOGS_KEY = 'tt_cloud_sync_logs_v1';
 const STORAGE_DIRTY_KEY = 'tt_cloud_sync_dirty_v1';
 const STORAGE_TOMBSTONE_KEY = 'tt_cloud_sync_tombstones_v1';
 const STORAGE_DEVICE_KEY = 'tt_cloud_sync_device_v1';
+const POST_RELOAD_GUARD_KEY = 'tt_cloud_sync_post_reload_ts';
+const POST_RELOAD_GUARD_TTL_MS = 15_000;
 const MAX_LOGS = 10;
 const FOCUS_PULL_COOLDOWN_MS = 20_000;
 const FOCUS_NETWORK_WAKE_DELAY_MS = 1_800;
@@ -169,6 +171,7 @@ const state = {
     pendingAutoPush: false,
     review: null,
     pendingAutoPull: false,
+    needsReloadAfterPull: false,
     dirtyDatasets: initialDirty.dirtyDatasets, // { [datasetId]: { seq, uploadedSeq } }
     dirtyChatPaths: new Set(initialDirty.dirtyChatPaths), // exact relative chat paths with unpushed local edits
     localDirtyLabels: new Set(initialDirty.localDirtyLabels),
@@ -1018,39 +1021,107 @@ function summarizeReport(direction, report, files, triggerLabel, mode = 'Increme
     return { ok: false, error: unexpectedMsg, safetyNote: '', files };
 }
 
-async function handlePostPullRefresh(pulledCount, pulledPaths, silent = false) {
+function isUserActivelyEditing() {
+    try {
+        const sendBox = typeof document.getElementById === 'function' ? document.getElementById('send_textarea') : null;
+        if (sendBox && typeof sendBox.value === 'string' && sendBox.value.trim().length > 0) {
+            return true;
+        }
+        const active = document.activeElement;
+        if (!active || active === document.body || active === document.documentElement) return false;
+        if (typeof active.closest === 'function' && active.closest('#ttcs-panel-backdrop')) return false;
+        const tag = String(active.tagName || '').toUpperCase();
+        if (tag === 'TEXTAREA') return !active.readOnly && !active.disabled;
+        if (tag === 'INPUT') {
+            const type = String(active.type || 'text').toLowerCase();
+            const nonTextTypes = new Set(['button', 'submit', 'reset', 'checkbox', 'radio', 'range', 'color', 'file', 'hidden', 'image']);
+            return !nonTextTypes.has(type) && !active.readOnly && !active.disabled;
+        }
+        return Boolean(active.isContentEditable);
+    } catch {
+        return false;
+    }
+}
+
+function triggerSafePageReload() {
+    try {
+        if (typeof sessionStorage !== 'undefined' && sessionStorage?.setItem) {
+            sessionStorage.setItem(POST_RELOAD_GUARD_KEY, String(Date.now()));
+        }
+    } catch {
+        // ignore
+    }
+    if (typeof window.location?.reload === 'function') {
+        window.location.reload();
+    }
+}
+
+function consumePostReloadGuard() {
+    try {
+        if (typeof sessionStorage === 'undefined' || !sessionStorage?.getItem) return false;
+        const raw = sessionStorage.getItem(POST_RELOAD_GUARD_KEY);
+        if (!raw) return false;
+        if (typeof sessionStorage.removeItem === 'function') {
+            sessionStorage.removeItem(POST_RELOAD_GUARD_KEY);
+        }
+        const ts = Number(raw);
+        return Number.isFinite(ts) && ts > 0 && (Date.now() - ts) < POST_RELOAD_GUARD_TTL_MS;
+    } catch {
+        return false;
+    }
+}
+
+async function handlePostPullRefresh(pulledCount, pulledPaths, silent = false, pulledDatasetIds = []) {
     if (pulledCount <= 0) return;
 
     const ctx = getSTContext();
-    const chatHint = getCurrentChatFileHint();
-    const charName = getCurrentChatLabel();
-    const selectedIds = getEffectiveDatasetIds();
-    const hasNonChat = selectedIds.some((id) => !id.startsWith('chat.'));
+    const uniquePaths = Array.from(new Set((pulledPaths || []).filter(Boolean)));
+    const scopeIds = Array.isArray(pulledDatasetIds) && pulledDatasetIds.length
+        ? pulledDatasetIds
+        : getEffectiveDatasetIds();
+    const scopeAllChat = scopeIds.length > 0 && scopeIds.every((id) => CHAT_DATASETS.includes(id));
+    const pathsComplete = uniquePaths.length >= pulledCount;
+    const pathsAllChat = uniquePaths.length > 0
+        && uniquePaths.every((p) => CHAT_DATASETS.includes(inferDatasetIdFromPath(p)));
+    const confirmedChatOnly = scopeAllChat || (pathsComplete && pathsAllChat);
 
-    const lowerPaths = pulledPaths.map((p) => String(p || '').toLowerCase());
-    const touchedCurrentChat = (chatHint && lowerPaths.some((p) => p.includes(chatHint.toLowerCase())))
-        || (charName && lowerPaths.some((p) => p.includes(charName.toLowerCase())))
-        || (lowerPaths.length === 0 && !hasNonChat);
+    if (confirmedChatOnly) {
+        const currentChatRel = getCurrentChatRelPath();
+        const chatHint = getCurrentChatFileHint();
+        const lowerPaths = uniquePaths.map((p) => String(p).toLowerCase());
+        const touchedCurrentChat = !pathsComplete
+            || (currentChatRel && lowerPaths.includes(currentChatRel.toLowerCase()))
+            || (chatHint && lowerPaths.some((p) => p.includes(chatHint.toLowerCase())));
 
-    if (touchedCurrentChat && typeof ctx?.reloadCurrentChat === 'function') {
-        try {
-            await ctx.reloadCurrentChat();
-            if (!silent) {
-                showToast(`已从云端拉取 ${pulledCount} 个更新并刷新当前聊天`);
+        if (touchedCurrentChat && typeof ctx?.reloadCurrentChat === 'function') {
+            try {
+                await ctx.reloadCurrentChat();
+                if (!silent) {
+                    showToast(`已从云端拉取 ${pulledCount} 个聊天更新并刷新当前会话`);
+                }
+                return;
+            } catch (err) {
+                console.warn('[tt-cloud-sync] reloadCurrentChat failed:', err);
             }
-            return;
-        } catch (err) {
-            console.warn('[tt-cloud-sync] reloadCurrentChat failed:', err);
         }
-    }
-
-    if (!silent) {
-        if (hasNonChat) {
-            showToast(`已拉取 ${pulledCount} 个文件，如有角色卡/设置变更可手动刷新界面`, true);
-        } else {
+        if (!silent) {
             showToast(`已从云端静默同步 ${pulledCount} 个聊天文件`);
         }
+        return;
     }
+
+    // Non-chat updates OR incomplete path report with non-chat datasets in scope:
+    // Full page reload is required so stale JS memory cannot overwrite freshly pulled disk files.
+    if (!state.isGenerating && !isUserActivelyEditing()) {
+        triggerSafePageReload();
+        return;
+    }
+
+    state.needsReloadAfterPull = true;
+    state.statusTone = 'pending';
+    state.statusText = '待刷新';
+    renderAll();
+    showToast(`已拉取 ${pulledCount} 个更新（含角色卡/世界书/设置），已暂停自动上传，请刷新页面生效`, true);
 }
 
 function isTransientSyncError(rawMessage) {
@@ -1856,6 +1927,7 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
     try {
         let pulledFilesTotal = 0;
         let pulledPaths = [];
+        const pulledDatasetIds = new Set();
         let pushedFilesTotal = 0;
         const blocked = new Set();
         const hasChat = effectiveIds.some(id => CHAT_DATASETS.includes(id));
@@ -1906,6 +1978,7 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
                 const res = await checked('pull', pullIds);
                 pulledFilesTotal = res.filesTotal;
                 pulledPaths = res.files;
+                if (res.filesTotal > 0) pullIds.forEach((id) => pulledDatasetIds.add(id));
             }
         }
         const pushIds = action === 'pull' ? [] : currentScope();
@@ -1924,6 +1997,7 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
                 const res = await checked('pull', safe);
                 pulledFilesTotal += res.filesTotal;
                 pulledPaths.push(...res.files);
+                if (res.filesTotal > 0) safe.forEach((id) => pulledDatasetIds.add(id));
                 if (res.filesTotal) await verifyChatRevisions(serverId, safe, res.files);
             }
         }
@@ -1973,7 +2047,7 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
         await refreshServerAndCatalog();
 
         if (pulledFilesTotal > 0 && !state.isGenerating && !hasUnpushedEdits(CHAT_DATASETS)) {
-            await handlePostPullRefresh(pulledFilesTotal, pulledPaths, !isManual || partial);
+            await handlePostPullRefresh(pulledFilesTotal, pulledPaths, !isManual || partial, Array.from(pulledDatasetIds));
         } else if (isManual && !partial) {
             if (pushedFilesTotal > 0) {
                 showToast(`已上传 ${pushedFilesTotal} 个更新到云端`);
@@ -2103,6 +2177,7 @@ function scheduleAutoPush(customLabel = '', datasetId = '') {
     }
 
     if (!state.config.autoSyncEnabled || !state.config.autoPushAfterChat) return;
+    if (state.needsReloadAfterPull) return;
     if (!server) return;
 
     state.scheduledPushServerId = server.server_device_id;
@@ -2112,7 +2187,7 @@ function scheduleAutoPush(customLabel = '', datasetId = '') {
     const delayMs = Math.max(5, Number(state.config.autoPushDebounceSec || 15)) * 1000;
     state.pushDebounceTimer = setTimeout(() => {
         state.pushDebounceTimer = null;
-        if (!state.config.autoSyncEnabled || !state.config.autoPushAfterChat) return;
+        if (!state.config.autoSyncEnabled || !state.config.autoPushAfterChat || state.needsReloadAfterPull) return;
         const curServer = getSelectedServer();
         if (!curServer || curServer.server_device_id !== state.scheduledPushServerId) return; // Abort if user switched servers while queued
         if (state.isGenerating || state.isSyncing) {
@@ -2143,10 +2218,11 @@ function autoPullScope(ids) {
 
 function triggerAutoPull(reason) {
     if (!state.config.autoSyncEnabled || !getSelectedServer()) return;
+    if (state.needsReloadAfterPull) return;
     // Never silently pull over unpushed offline/dirty local edits
     const ids = autoPullScope(getEffectiveDatasetIds());
     if (!ids.length) return;
-    if (state.isGenerating) {
+    if (state.isGenerating || isUserActivelyEditing()) {
         state.pendingAutoPull = true;
         return;
     }
@@ -2177,7 +2253,7 @@ function bindSillyTavernEvents() {
             }
             if (state.pendingAutoPush && !state.isSyncing) {
                 state.pendingAutoPush = false;
-                if (state.config.autoSyncEnabled && state.config.autoPushAfterChat && !state.offlineDirtyGuard) {
+                if (state.config.autoSyncEnabled && state.config.autoPushAfterChat && !state.offlineDirtyGuard && !state.needsReloadAfterPull) {
                     const ids = (state.scheduledPushDatasetIds || []).filter(id => getEffectiveDatasetIds().includes(id));
                     if (ids.length && state.scheduledPushServerId === getSelectedServer()?.server_device_id) runSync('push', '自动', 0, ids);
                 }
@@ -2264,6 +2340,16 @@ function bindSillyTavernEvents() {
                 }, FOCUS_NETWORK_WAKE_DELAY_MS);
             }
         }
+    });
+
+    document.addEventListener('focusout', () => {
+        if (!state.pendingAutoPull || state.isGenerating || state.isSyncing || state.needsReloadAfterPull) return;
+        setTimeout(() => {
+            if (state.pendingAutoPull && !state.isGenerating && !state.isSyncing && !isUserActivelyEditing()) {
+                state.pendingAutoPull = false;
+                triggerAutoPull('编辑后自动');
+            }
+        }, 300);
     });
 
     window.addEventListener('online', () => {
@@ -2535,6 +2621,16 @@ function renderSyncTab(server) {
             </div>
             ${reviewableIds().map(id => `<button type="button" class="ttcs-btn" data-ttcs-review="${escapeHtml(id)}">已核对一致 · ${escapeHtml(pendingSummary([id]))}</button>`).join('')}
         </div>
+
+        ${state.needsReloadAfterPull ? `
+            <div class="ttcs-card" style="border-color: rgba(245,166,35,0.45); background: rgba(245,166,35,0.09);">
+                <div class="ttcs-section-title" style="color:#f7bc54;">已拉取新数据，请刷新页面生效</div>
+                <div class="ttcs-muted">本轮拉取包含角色卡、世界书或设置更新（或未能完整核对路径）。为防旧内存写回覆盖新文件，已暂停自动上传。</div>
+                <div class="ttcs-actions" style="margin-top:8px;">
+                    <button type="button" class="ttcs-btn ttcs-btn-primary" id="ttcs-btn-reload-now">立即刷新页面</button>
+                </div>
+            </div>
+        ` : ''}
 
         ${state.offlineDirtyGuard && !autoPullScope(activeIds).length ? `
             <div class="ttcs-card" style="border-color: rgba(245,166,35,0.45); background: rgba(245,166,35,0.09);">
@@ -3184,6 +3280,7 @@ function bindPanelInteractions() {
         renderPillOnly();
     });
 
+    panelEl.querySelector('#ttcs-btn-reload-now')?.addEventListener('click', () => triggerSafePageReload());
     panelEl.querySelector('#ttcs-btn-both')?.addEventListener('click', () => runSync('both', '手动'));
     panelEl.querySelector('#ttcs-btn-pull')?.addEventListener('click', () => runSync('pull', '手动'));
     panelEl.querySelectorAll('[data-ttcs-review]').forEach(btn =>
@@ -3509,7 +3606,8 @@ async function init() {
         saveConfig();
     }
 
-    if (state.tauriAvailable && state.config.autoSyncEnabled && state.config.autoPullOnStart && initialServer) {
+    const skippedStartupPullAfterReload = consumePostReloadGuard();
+    if (!skippedStartupPullAfterReload && state.tauriAvailable && state.config.autoSyncEnabled && state.config.autoPullOnStart && initialServer) {
         setTimeout(() => {
             triggerAutoPull('启动自动');
         }, 2500);

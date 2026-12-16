@@ -17,19 +17,22 @@ function storage() {
 }
 const ok = n => ({ result:{status:'completed',summary:{files_total:n,bytes_total:0,files_deleted:0}} });
 const tick = () => new Promise(resolve => setImmediate(resolve));
-async function client(db=storage(), servers=['A'],fetchMock=undefined) {
+async function client(db=storage(), servers=['A'],fetchMock=undefined, sessionDb=new Map()) {
   const timers=new Map(), calls=[], events={}, web={}, clicks={};
-  let seq=0;
+  let seq=0, reloaded=0, chatReloaded=0;
   const env={
-    console, navigator:{userAgent:"Windows"}, crypto:require('node:crypto').webcrypto,
+    console, URL, navigator:{userAgent:"Windows"}, crypto:require('node:crypto').webcrypto,
     ArrayBuffer, Uint8Array,
-    localStorage:{getItem:k=>db.get(k)??null,setItem:(k,v)=>db.set(k,v)},
+    localStorage:{getItem:k=>db.get(k)??null,setItem:(k,v)=>db.set(k,v),removeItem:k=>db.delete(k)},
+    sessionStorage:{getItem:k=>sessionDb.get(k)??null,setItem:(k,v)=>sessionDb.set(k,v),removeItem:k=>sessionDb.delete(k)},
+    location:{reload(){reloaded+=1}},
     setTimeout(fn,ms){const id=++seq;timers.set(id,{fn,ms});return id},
     clearTimeout(id){timers.delete(id)},
-    document:{readyState:'loading',visibilityState:'visible',addEventListener(k,v){web[k]=v}},
+    document:{readyState:'loading',visibilityState:'visible',baseURI:'http://localhost/',activeElement:null,body:{},documentElement:{},getElementById:()=>null,addEventListener(k,v){web[k]=v}},
     addEventListener(k,v){web[k]=v},
     SillyTavern:{getContext:()=>({
       characterId:0,characters:[{avatar:"Alice.png",name:"Alice"}],chatId:"current",eventTypes:new Proxy({},{get:(_,k)=>k}),
+      reloadCurrentChat:async()=>{chatReloaded+=1},
       eventSource:{on(k,v){events[k]=v}}
     })},
     respond:async()=>ok(0),
@@ -59,7 +62,7 @@ async function client(db=storage(), servers=['A'],fetchMock=undefined) {
     if(!entry)return false;
     timers.delete(entry[0]);entry[1].fn();await tick();return true;
   };
-  return {env,db,events,web,calls,fire,timers,...env.api};
+  return {env,db,sessionDb,events,web,calls,fire,timers,get reloaded(){return reloaded},get chatReloaded(){return chatReloaded},...env.api};
 }
 test('control: clean startup pulls once from selected server',async()=>{
   const x=await client();await x.fire(2500);
@@ -413,5 +416,61 @@ test('in-scope settings zero-transfer upload clears pending badge without affect
   await x.runSync('both');
   assert.equal(x.hasUnpushedEdits(['settings.core']),false);
   assert.equal(x.state.statusText,'已同步');
+});
+test('active editing defers automatic pull until idle',async()=>{
+  const x=await client();
+  x.env.document.getElementById=id=>id==='send_textarea'?{value:'drafting...'}:null;
+  await x.fire(2500);
+  assert.equal(x.calls.length,0);
+  assert.equal(x.state.pendingAutoPull,true);
+});
+test('chat-only pull reloads current chat without reloading full page',async()=>{
+  const x=await client();
+  x.env.respond=async()=>{
+    x.state.activePaths.add('default-user/chats/Alice/current.jsonl');
+    return ok(1);
+  };
+  await x.runSync('pull');
+  assert.equal(x.chatReloaded,1);
+  assert.equal(x.reloaded,0);
+});
+test('pull with non-chat file triggers full page reload and sets loop guard',async()=>{
+  const x=await client();
+  x.state.config.datasetIds=['chat.character.history','world.info'];
+  x.env.respond=async()=>{
+    x.state.activePaths.add('default-user/worlds/lore.json');
+    return ok(1);
+  };
+  await x.runSync('pull');
+  assert.equal(x.reloaded,1);
+  assert.ok(x.sessionDb.has('tt_cloud_sync_post_reload_ts'));
+});
+test('incomplete pulled path list with non-chat scope conservatively reloads full page',async()=>{
+  const x=await client();
+  x.state.config.datasetIds=['chat.character.history','world.info'];
+  x.env.respond=async()=>ok(2);
+  await x.runSync('pull');
+  assert.equal(x.reloaded,1);
+});
+test('startup immediately after post-pull reload skips automatic startup pull',async()=>{
+  const sessionDb=new Map([['tt_cloud_sync_post_reload_ts',String(Date.now())]]);
+  const x=await client(storage(),['A'],undefined,sessionDb);
+  await x.fire(2500);
+  assert.equal(x.calls.length,0);
+  assert.equal(sessionDb.has('tt_cloud_sync_post_reload_ts'),false);
+});
+test('non-chat pull while editing pauses auto-push instead of force-reloading',async()=>{
+  const x=await client();
+  x.state.config.datasetIds=['chat.character.history','world.info'];
+  x.env.document.activeElement={tagName:'TEXTAREA',readOnly:false,disabled:false};
+  x.env.respond=async()=>{
+    x.state.activePaths.add('default-user/worlds/lore.json');
+    return ok(1);
+  };
+  await x.runSync('pull');
+  assert.equal(x.reloaded,0);
+  assert.equal(x.state.needsReloadAfterPull,true);
+  x.events.MESSAGE_EDITED();
+  assert.equal(await x.fire(15000),false);
 });
 
