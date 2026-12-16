@@ -473,4 +473,42 @@ test('non-chat pull while editing pauses auto-push instead of force-reloading',a
   x.events.MESSAGE_EDITED();
   assert.equal(await x.fire(15000),false);
 });
+test('non-chat pull enters reload protection even when chat has unconfirmed edits',async()=>{
+  const x=await client();
+  x.state.config.datasetIds=['chat.character.history','world.info'];
+  x.events.MESSAGE_EDITED();
+  x.env.respond=async(cmd)=>{
+    if(cmd==='tt_sync_pull'){
+      x.state.activePaths.add('default-user/worlds/lore.json');
+      return ok(1);
+    }
+    return ok(0);
+  };
+  await x.runSync('both');
+  assert.equal(x.reloaded,0);
+  assert.equal(x.state.needsReloadAfterPull,true);
+  assert.equal(x.state.statusText,'待刷新');
+});
+test('non-chat pull followed by push failure still enforces reload consistency',async()=>{
+  const x=await client();
+  x.state.config.datasetIds=['chat.character.history','world.info'];
+  x.env.respond=async(cmd)=>{
+    if(cmd==='tt_sync_pull'){
+      x.state.activePaths.add('default-user/worlds/lore.json');
+      return ok(1);
+    }
+    throw Error('network offline');
+  };
+  await x.runSync('both');
+  assert.equal(x.reloaded,1);
+});
+test('needsReloadAfterPull blocks an already-scheduled 4s network retry upload',async()=>{
+  const x=await client();
+  x.env.respond=async()=>{throw Error('network offline')};
+  await x.runSync('push','auto');
+  assert.equal(x.calls.length,1);
+  x.state.needsReloadAfterPull=true;
+  await x.fire(4000);
+  assert.equal(x.calls.length,1);
+});
 
