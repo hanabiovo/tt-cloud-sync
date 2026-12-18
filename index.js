@@ -1,4 +1,4 @@
-// TT Cloud Sync (tt-cloud-sync) v0.9.7
+// TT Cloud Sync (tt-cloud-sync) v0.9.8
 // Single-source-of-truth cloud sync frontend extension for TauriTavern (powered by TT-Sync).
 
 const STORAGE_CONFIG_KEY = 'tt_cloud_sync_config_v1';
@@ -178,6 +178,7 @@ const state = {
     offlineDirtyGuard: initialDirty.offlineDirtyGuard,
     serverBuckets: initialServerBuckets, // Server-specific queues, cursors and verified file revisions.
     tombstoneConflictNote: '',
+    remoteTombstoneConflicts: [],
     activeSpecialPanel: '', // '' | 'mirror' | 'rollback'
     rollbackSubTab: 'trash', // 'trash' | 'history'
     mirrorScopeMode: 'chat', // 'chat' | 'selected'
@@ -1695,11 +1696,70 @@ async function resolveDeleteConflict(serverId, opId, action) {
     }
 }
 
+async function resolveRemoteTombstoneConflict(tombstoneId, action) {
+    if (state.isSyncing || state.isGenerating) return showToast('请等待当前操作结束');
+    const idx = state.remoteTombstoneConflicts.findIndex((c) => c.id === tombstoneId);
+    if (idx < 0) return;
+    const item = state.remoteTombstoneConflicts[idx];
+    const bucket = getServerBucket(item.serverId);
+
+    if (action === 'delete_local') {
+        state.isApplyingRemoteDelete = true;
+        try {
+            let deleteOk = false;
+            try {
+                if (item.type === 'chat' && item.characterDir && item.fileName) {
+                    await tauriInvoke('delete_chat', {
+                        character_name: item.characterDir,
+                        file_name: item.fileName,
+                    });
+                    deleteOk = true;
+                } else if (item.type === 'group_chat' && item.fileName) {
+                    await tauriInvoke('delete_group_chat', {
+                        dto: { id: item.fileName },
+                    });
+                    deleteOk = true;
+                }
+            } catch (delErr) {
+                if (isFileNotFoundError(delErr)) {
+                    deleteOk = true;
+                } else {
+                    console.warn('[tt-cloud-sync] manual remote delete failed:', item.path, delErr);
+                    showToast(`删除本机副本失败：${String(delErr?.message || delErr)}`);
+                    return;
+                }
+            }
+            if (!deleteOk) return;
+            delete bucket.fileRevisions[item.path];
+            state.dirtyChatPaths.delete(item.path);
+            saveDirtyState();
+        } finally {
+            state.isApplyingRemoteDelete = false;
+        }
+    }
+
+    bucket.appliedTombstoneIds = [...new Set([...bucket.appliedTombstoneIds, item.id])];
+    saveServerBuckets();
+    state.remoteTombstoneConflicts.splice(idx, 1);
+    if (state.remoteTombstoneConflicts.length === 0) {
+        state.tombstoneConflictNote = '';
+        if (state.statusText === '同步受阻') {
+            state.statusTone = 'idle';
+            state.statusText = '已解锁';
+        }
+    }
+    renderAll();
+    showToast(action === 'delete_local'
+        ? '已同步删除本机副本，现在可以点击「立即同步」继续了'
+        : '已保留本机副本并忽略此次删除记录，现在可以点击「立即同步」继续了');
+}
+
 async function syncRemoteTombstones(serverId, targetDatasetIds) {
     const result = {
         applied: 0,
         blockedPushDatasets: new Set(),
         conflictPaths: [],
+        conflicts: [],
         failedPaths: [],
     };
     if (!serverId || !isHistoryApiConfigured()) return result;
@@ -1751,6 +1811,16 @@ async function syncRemoteTombstones(serverId, targetDatasetIds) {
             if (state.isGenerating || state.dirtyChatPaths.has(t.path) || (state.offlineDirtyGuard && hasUnpushedEdits([dsId]))) {
                 result.blockedPushDatasets.add(dsId);
                 result.conflictPaths.push(t.path);
+                result.conflicts.push({
+                    id: t.id,
+                    serverId,
+                    type: t.type,
+                    characterDir: t.characterDir || '',
+                    fileName: t.fileName || '',
+                    path: t.path,
+                    dsId,
+                    reason: '本机该聊天存在未上传改动',
+                });
 
                 continue;
             }
@@ -1764,6 +1834,18 @@ async function syncRemoteTombstones(serverId, targetDatasetIds) {
                         state.dirtyChatPaths.has(t.path) || state.isGenerating)) {
                         result.blockedPushDatasets.add(dsId);
                         result.conflictPaths.push(t.path);
+                        result.conflicts.push({
+                            id: t.id,
+                            serverId,
+                            type: t.type,
+                            characterDir: t.characterDir || '',
+                            fileName: t.fileName || '',
+                            path: t.path,
+                            dsId,
+                            reason: hashOf(bucket.fileRevisions[t.path])
+                                ? '本机内容与上次同步版本不一致'
+                                : '本机尚无该聊天的历史同步基线（另一端已删除）',
+                        });
                         continue;
                     }
                     if (local === null) {
@@ -1910,6 +1992,7 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
     state.isSyncing = true;
     state.lastError = '';
     state.tombstoneConflictNote = '';
+    state.remoteTombstoneConflicts = [];
     if (isManual) state.lastSyncBanner = null;
     state.statusTone = 'syncing';
     state.statusText = action === 'pull' ? '拉取中' : action === 'push' ? '上传中' : '同步中';
@@ -1951,9 +2034,9 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
             const available = effectiveIds.filter(id => !blocked.has(id));
             const tomb = await syncRemoteTombstones(serverId, available);
             for (const id of tomb.blockedPushDatasets) blocked.add(id);
+            state.remoteTombstoneConflicts = tomb.conflicts || [];
             if (tomb.conflictPaths.length) {
-                state.tombstoneConflictNote = '本机版本与删除记录无法核对，请先备份本地副本并检查回收站：'
-                    + tomb.conflictPaths.slice(0, 3).map(formatHistoryFileName).join('、');
+                state.tombstoneConflictNote = '本机版本与删除记录无法核对，请选择按云端删除本机副本，或保留本机副本以解除阻塞：';
             }
             pending();
         } else if (hasChat) {
@@ -2647,10 +2730,20 @@ function renderSyncTab(server) {
             </div>
         ` : ''}
 
-        ${state.tombstoneConflictNote ? `
+        ${(state.tombstoneConflictNote || state.remoteTombstoneConflicts.length > 0) ? `
             <div class="ttcs-card" style="border-color: rgba(245,166,35,0.45); background: rgba(245,166,35,0.09);">
-                <div class="ttcs-section-title" style="color:#f7bc54;">删除冲突保护已触发</div>
-                <div class="ttcs-muted">${escapeHtml(state.tombstoneConflictNote)}</div>
+                <div class="ttcs-section-title" style="color:#f7bc54;">删除冲突保护已触发${state.remoteTombstoneConflicts.length ? `（${state.remoteTombstoneConflicts.length} 项）` : ''}</div>
+                ${state.tombstoneConflictNote ? `<div class="ttcs-muted">${escapeHtml(state.tombstoneConflictNote)}</div>` : ''}
+                ${state.remoteTombstoneConflicts.map((c) => `
+                    <div class="ttcs-hist-item" style="margin-top:6px;">
+                        <div style="font-size:12px;"><strong>${escapeHtml(formatHistoryFileName(c.path))}</strong></div>
+                        <div class="ttcs-muted" style="font-size:11px;">${escapeHtml(c.reason)}</div>
+                        <div class="ttcs-actions" style="margin-top:5px;">
+                            <button type="button" class="ttcs-btn" data-remote-tombstone-delete="${escapeHtml(c.id)}" style="font-size:11px;padding:3px 8px;border-color:rgba(255,77,79,0.45);color:#fca5a5;">同步删除本机这份</button>
+                            <button type="button" class="ttcs-btn" data-remote-tombstone-keep="${escapeHtml(c.id)}" style="font-size:11px;padding:3px 8px;">保留本机（忽略删除）</button>
+                        </div>
+                    </div>
+                `).join('')}
             </div>
         ` : ''}
 
@@ -3342,6 +3435,18 @@ function bindPanelInteractions() {
             const id = btn.getAttribute('data-trash-do') || '';
             const relPath = btn.getAttribute('data-trash-path') || '';
             if (id) restoreFromCloudTrash(id, relPath);
+        });
+    });
+    panelEl.querySelectorAll('[data-remote-tombstone-delete]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const id = btn.getAttribute('data-remote-tombstone-delete') || '';
+            if (id) resolveRemoteTombstoneConflict(id, 'delete_local');
+        });
+    });
+    panelEl.querySelectorAll('[data-remote-tombstone-keep]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const id = btn.getAttribute('data-remote-tombstone-keep') || '';
+            if (id) resolveRemoteTombstoneConflict(id, 'keep_local');
         });
     });
     panelEl.querySelectorAll('[data-conflict-keep]').forEach((btn) => {

@@ -54,7 +54,7 @@ async function client(db=storage(), servers=['A'],fetchMock=undefined, sessionDb
   vm.runInContext(`
     renderAll=renderPillOnly=renderProgressOnly=ensureUIElements=showToast=
       startSuppressingNativeProgressPopup=stopSuppressingNativeProgressPopup=()=>{};
-    window.api={state,init,runSync,scheduleAutoPush,triggerAutoPull,saveConfig,bindPanelInteractions,flushPendingDeletes,syncRemoteTombstones,hasUnpushedEdits};
+    window.api={state,init,runSync,scheduleAutoPush,triggerAutoPull,saveConfig,bindPanelInteractions,flushPendingDeletes,syncRemoteTombstones,resolveRemoteTombstoneConflict,hasUnpushedEdits};
   `,env);
   await env.api.init();
   const fire=async ms=>{
@@ -510,5 +510,28 @@ test('needsReloadAfterPull blocks an already-scheduled 4s network retry upload',
   x.state.needsReloadAfterPull=true;
   await x.fire(4000);
   assert.equal(x.calls.length,1);
+});
+test('remote tombstone conflict can be resolved by deleting local copy and unblocks sync',async()=>{
+  const x=await pair();
+  delete x.state.serverBuckets.A.fileRevisions[oldPath];
+  await x.runSync('both');
+  assert.equal(x.state.remoteTombstoneConflicts.length,1);
+  assert.equal(x.calls.length,0);
+  await x.resolveRemoteTombstoneConflict(x.state.remoteTombstoneConflicts[0].id,'delete_local');
+  assert.equal(x.m.local,false);
+  assert.equal(x.state.remoteTombstoneConflicts.length,0);
+  await x.runSync('both');
+  assert.ok(x.calls.length>0);
+});
+test('remote tombstone conflict can be resolved by keeping local copy and unblocks sync',async()=>{
+  const x=await pair();
+  delete x.state.serverBuckets.A.fileRevisions[oldPath];
+  await x.runSync('both');
+  assert.equal(x.state.remoteTombstoneConflicts.length,1);
+  await x.resolveRemoteTombstoneConflict(x.state.remoteTombstoneConflicts[0].id,'keep_local');
+  assert.equal(x.m.local,true);
+  assert.equal(x.state.remoteTombstoneConflicts.length,0);
+  await x.runSync('both');
+  assert.ok(x.calls.length>0);
 });
 
