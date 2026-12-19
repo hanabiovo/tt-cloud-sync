@@ -54,7 +54,7 @@ async function client(db=storage(), servers=['A'],fetchMock=undefined, sessionDb
   vm.runInContext(`
     renderAll=renderPillOnly=renderProgressOnly=ensureUIElements=showToast=
       startSuppressingNativeProgressPopup=stopSuppressingNativeProgressPopup=()=>{};
-    window.api={state,init,runSync,scheduleAutoPush,triggerAutoPull,saveConfig,bindPanelInteractions,flushPendingDeletes,syncRemoteTombstones,resolveRemoteTombstoneConflict,hasUnpushedEdits};
+    window.api={state,init,runSync,scheduleAutoPush,triggerAutoPull,saveConfig,bindPanelInteractions,flushPendingDeletes,syncRemoteTombstones,resolveRemoteTombstoneConflict,resolveDeleteConflict,resolveUnverifiedChatPath,hasUnpushedEdits};
   `,env);
   await env.api.init();
   const fire=async ms=>{
@@ -534,4 +534,72 @@ test('remote tombstone conflict can be resolved by keeping local copy and unbloc
   await x.runSync('both');
   assert.ok(x.calls.length>0);
 });
+test('partial hash verification prunes verified path, records diagnostic, and one-click pull_cloud unblocks sync',async()=>{
+  const x=await pair();
+  const curPath=oldPath.replace('old.jsonl','current.jsonl');
+  x.m.changes=[];
+  x.m.turns=100;
+  // oldPath matches local (100), curPath mismatches cloud (150 vs local 100)
+  x.m.revisions={[oldPath]:digest(100),[curPath]:digest(150)};
+  x.state.dirtyChatPaths.add(oldPath);
+  x.events.MESSAGE_EDITED();
+  await x.runSync('both');
+  // Verified path is pruned; only mismatched curPath remains
+  assert.equal(x.state.dirtyChatPaths.has(oldPath),false);
+  assert.equal(x.state.dirtyChatPaths.has(curPath),true);
+  assert.equal(x.state.unverifiedChatPaths.length,1);
+  assert.equal(x.state.unverifiedChatPaths[0].path,curPath);
+  assert.equal(x.state.unverifiedChatPaths[0].code,'hash_mismatch');
+  assert.equal(x.hasUnpushedEdits(['chat.character.history']),true);
+  // One-click unblock + pull clears dirty state and triggers pull
+  const callsBefore=x.calls.length;
+  await x.resolveUnverifiedChatPath(curPath,'pull_cloud');
+  assert.equal(x.state.unverifiedChatPaths.length,0);
+  assert.equal(x.hasUnpushedEdits(['chat.character.history']),false);
+  assert.equal(x.calls[callsBefore].cmd,'tt_sync_pull');
+});
+test('resolveUnverifiedChatPath dismiss clears blocked path without pulling',async()=>{
+  const x=await pair();
+  const curPath=oldPath.replace('old.jsonl','current.jsonl');
+  x.m.changes=[];x.m.revisions={[curPath]:digest(150)};
+  x.events.MESSAGE_EDITED();
+  await x.runSync('push');
+  assert.equal(x.state.unverifiedChatPaths.length,1);
+  const callsBefore=x.calls.length;
+  await x.resolveUnverifiedChatPath(curPath,'dismiss');
+  assert.equal(x.state.unverifiedChatPaths.length,0);
+  assert.equal(x.hasUnpushedEdits(['chat.character.history']),false);
+  assert.equal(x.calls.length,callsBefore);
+});
+test('stale dirty chat path absent on both local and cloud auto-clears without writing fileRevisions',async()=>{
+  const x=await pair();
+  const ghostPath='default-user/chats/Alice/deleted-ghost.jsonl';
+  x.m.changes=[];
+  x.m.revisions={};
+  const origInvoke=x.env.__TAURI__.core.invoke;
+  x.env.__TAURI__.core.invoke=async(c,a)=>{
+    if(c==='open_chat_payload_jsonl'&&a.target?.fileName==='deleted-ghost') return null;
+    return origInvoke(c,a);
+  };
+  x.state.dirtyChatPaths.add(ghostPath);
+  x.state.dirtyDatasets['chat.character.history']={seq:1,uploadedSeq:0};
+  await x.runSync('push');
+  assert.equal(x.state.dirtyChatPaths.has(ghostPath),false);
+  assert.equal(x.hasUnpushedEdits(['chat.character.history']),false);
+  assert.equal(x.state.serverBuckets.A.fileRevisions[ghostPath],undefined);
+});
+test('resolveDeleteConflict keep_cloud clears dirtyChatPaths so follow-up pull runs',async()=>{
+  const x=await pair();
+  x.state.config.autoSyncEnabled=false;
+  x.state.dirtyChatPaths.add(oldPath);
+  x.state.dirtyDatasets['chat.character.history']={seq:1,uploadedSeq:0};
+  x.events.CHAT_DELETED('old');await tick();
+  assert.equal(x.state.serverBuckets.A.deleteConflicts.length,1);
+  const opId=x.state.serverBuckets.A.deleteConflicts[0].opId;
+  await x.resolveDeleteConflict('A',opId,'keep_cloud');
+  assert.equal(x.state.dirtyChatPaths.has(oldPath),false);
+  assert.equal(x.hasUnpushedEdits(['chat.character.history']),false);
+  assert.ok(x.calls.some(c=>c.cmd==='tt_sync_pull'));
+});
+
 

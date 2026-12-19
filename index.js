@@ -1,4 +1,4 @@
-// TT Cloud Sync (tt-cloud-sync) v0.9.8
+// TT Cloud Sync (tt-cloud-sync) v0.9.9
 // Single-source-of-truth cloud sync frontend extension for TauriTavern (powered by TT-Sync).
 
 const STORAGE_CONFIG_KEY = 'tt_cloud_sync_config_v1';
@@ -179,6 +179,7 @@ const state = {
     serverBuckets: initialServerBuckets, // Server-specific queues, cursors and verified file revisions.
     tombstoneConflictNote: '',
     remoteTombstoneConflicts: [],
+    unverifiedChatPaths: [],
     activeSpecialPanel: '', // '' | 'mirror' | 'rollback'
     rollbackSubTab: 'trash', // 'trash' | 'history'
     mirrorScopeMode: 'chat', // 'chat' | 'selected'
@@ -1412,31 +1413,133 @@ function hashOf(value) {
     return /^[0-9a-f]{64}$/.test(hash) ? hash : '';
 }
 
-async function verifyChatRevisions(serverId, ids, paths) {
+function clearDirtyChatPath(path, ackIfEmpty = true) {
+    if (!path) return false;
+    const dsId = inferDatasetIdFromPath(path);
+    const removed = state.dirtyChatPaths.delete(path);
+    state.unverifiedChatPaths = state.unverifiedChatPaths.filter((item) => item.path !== path);
+    if (ackIfEmpty && dsId && CHAT_DATASETS.includes(dsId) && hasUnpushedEdits([dsId])) {
+        const others = [...state.dirtyChatPaths].some((p) => inferDatasetIdFromPath(p) === dsId);
+        if (!others) {
+            acknowledgeUploadedSeqs(snapshotDirtySeqs([dsId]), [dsId]);
+            return true;
+        }
+    }
+    if (removed) saveDirtyState();
+    return removed;
+}
+
+async function verifyChatRevisions(serverId, ids, paths, recordUnverified = false) {
     const verified = new Set();
     if (!ids.some(id => CHAT_DATASETS.includes(id)) || !isHistoryApiConfigured()) return verified;
     const bucket = getServerBucket(serverId);
     const candidates = new Set([...state.dirtyChatPaths, getCurrentChatRelPath(), ...paths]);
+    const unverified = [];
+    const recordApiError = (detail) => {
+        if (!recordUnverified) return;
+        for (const path of state.dirtyChatPaths) {
+            const dsId = inferDatasetIdFromPath(path);
+            if (!ids.includes(dsId)) continue;
+            unverified.push({
+                path,
+                datasetId: dsId,
+                code: 'api_error',
+                reason: `历史备份接口 /revisions 核验失败（${detail}）`,
+            });
+        }
+    };
     try {
         const res = await fetch(getHistoryApiBase() + '/revisions?scope=chats', {
             headers: { Authorization: 'Bearer ' + state.config.historyApiToken.trim() },
         });
-        if (!res.ok) return verified;
-        const {revisions} = await res.json();
-        if (!isPlainObject(revisions)) return verified;
-        for (const path of candidates) {
-            if (!ids.includes(inferDatasetIdFromPath(path)) || !chatTarget(path)) continue;
-            const expected = hashOf(revisions[path]);
-            if (!expected) continue;
-            try {
-                if (await localDigest(path) !== expected) continue;
-                if (getSelectedServer()?.server_device_id !== serverId || bucket.pendingDeletes.some(d => d.path === path)) continue;
-                bucket.fileRevisions[path] = revisions[path];
-                verified.add(path);
-            } catch { /* Unknown bytes cannot authorize a deletion. */ }
+        if (!res.ok) {
+            recordApiError(`HTTP ${res.status}`);
+        } else {
+            const data = await res.json().catch(() => null);
+            const revisions = data?.revisions;
+            if (!isPlainObject(revisions)) {
+                recordApiError('返回格式异常');
+            } else {
+                const nfcRevisions = new Map();
+                for (const [k, v] of Object.entries(revisions)) {
+                    nfcRevisions.set(String(k).normalize('NFC'), v);
+                }
+                for (const path of candidates) {
+                    const dsId = inferDatasetIdFromPath(path);
+                    if (!ids.includes(dsId) || !chatTarget(path)) continue;
+                    const isDirty = state.dirtyChatPaths.has(path);
+                    const rawRev = revisions[path] ?? nfcRevisions.get(String(path).normalize('NFC'));
+                    const expected = hashOf(rawRev);
+                    let local;
+                    try {
+                        local = await localDigest(path);
+                    } catch (err) {
+                        if (recordUnverified && isDirty) {
+                            unverified.push({
+                                path,
+                                datasetId: dsId,
+                                code: 'local_read_error',
+                                reason: String(err?.message || '本机无法读取该聊天文件'),
+                            });
+                        }
+                        continue;
+                    }
+                    if (local === null) {
+                        const hasDeleteRecord = bucket.pendingDeletes.some(d => d.path === path)
+                            || bucket.deleteConflicts.some(c => c.path === path);
+                        if (!expected && !hasDeleteRecord) {
+                            // Absent on both local and cloud: clear stale dirty path without writing fileRevisions.
+                            verified.add(path);
+                        } else if (recordUnverified && isDirty) {
+                            unverified.push({
+                                path,
+                                datasetId: dsId,
+                                code: 'missing_locally',
+                                reason: expected
+                                    ? '本机已不存在此文件（可能已删除或改名），但云端仍有副本'
+                                    : '本机已不存在此文件，且存在待处理的删除记录',
+                            });
+                        }
+                        continue;
+                    }
+                    if (!expected) {
+                        if (recordUnverified && isDirty) {
+                            unverified.push({
+                                path,
+                                datasetId: dsId,
+                                code: 'missing_on_cloud',
+                                reason: '云端暂未查到该文件（可能未上传成功、路径名不一致或备份服务尚未索引）',
+                            });
+                        }
+                        continue;
+                    }
+                    if (local !== expected) {
+                        if (recordUnverified && isDirty) {
+                            unverified.push({
+                                path,
+                                datasetId: dsId,
+                                code: 'hash_mismatch',
+                                reason: '本机与云端内容不一致（常见原因：云端已有更新版本，增量上传不会覆盖云端新版）',
+                            });
+                        }
+                        continue;
+                    }
+                    if (getSelectedServer()?.server_device_id !== serverId || bucket.pendingDeletes.some(d => d.path === path)) continue;
+                    bucket.fileRevisions[path] = rawRev;
+                    verified.add(path);
+                }
+                saveServerBuckets();
+            }
         }
-        saveServerBuckets();
-    } catch { /* Missing proof leaves the last known common version intact. */ }
+    } catch {
+        recordApiError('网络异常或接口不可达');
+    }
+    if (recordUnverified) {
+        state.unverifiedChatPaths = [
+            ...state.unverifiedChatPaths.filter((item) => !ids.includes(item.datasetId)),
+            ...unverified,
+        ];
+    }
     return verified;
 }
 
@@ -1475,6 +1578,39 @@ function confirmUpload(snapshot, ids, result, verified) {
         return ids.length === 1 || result.files.some(p => inferDatasetIdFromPath(p) === id);
     });
     acknowledgeUploadedSeqs(snapshot, confirmed);
+    let pruned = false;
+    for (const id of ids) {
+        if (confirmed.includes(id) || !CHAT_DATASETS.includes(id) || !isHistoryApiConfigured()) continue;
+        for (const p of Array.from(state.dirtyChatPaths)) {
+            if (inferDatasetIdFromPath(p) === id && verified.has(p)) {
+                state.dirtyChatPaths.delete(p);
+                pruned = true;
+            }
+        }
+    }
+    if (pruned) saveDirtyState();
+}
+
+async function resolveUnverifiedChatPath(path, action) {
+    if (state.isSyncing || state.isGenerating) return showToast('请等待当前操作结束');
+    const dsId = inferDatasetIdFromPath(path);
+    clearDirtyChatPath(path, true);
+    state.lastSyncBanner = null;
+    if (!hasUnpushedEdits(getEffectiveDatasetIds())) {
+        state.statusTone = 'idle';
+        state.statusText = '已解锁';
+    }
+    renderAll();
+    if (action === 'pull_cloud') {
+        if (dsId && !hasUnpushedEdits([dsId])) {
+            showToast('已解除拦截，正在从云端拉取最新聊天...');
+            await runSync('pull', '手动', 0, [dsId]);
+        } else {
+            showToast('已忽略该路径，同类别还有其他待核验路径，请继续处理后再拉取');
+        }
+        return;
+    }
+    showToast('已忽略此路径的哈希核验拦截');
 }
 
 // Only offer review for events included in this server's completed push.
@@ -1501,6 +1637,7 @@ function reviewPending(id) {
 
 function selectServer(id) {
     state.review = null;
+    state.unverifiedChatPaths = [];
     if (id !== state.config.selectedServerId) {
         clearAutoTimers();
         state.config.autoSyncEnabled = false;
@@ -1672,6 +1809,7 @@ async function resolveDeleteConflict(serverId, opId, action) {
     bucket.deleteConflicts.splice(idx, 1);
 
     if (action === 'keep_cloud') {
+        clearDirtyChatPath(conflict.path, true);
         saveServerBuckets();
         showToast('已保留云端新版，正在拉回本机...');
         const ds = inferDatasetIdFromPath(conflict.path);
@@ -1688,6 +1826,7 @@ async function resolveDeleteConflict(serverId, opId, action) {
         saveServerBuckets();
         const res = await flushPendingDeletes(serverId, forcedItem.opId);
         if (res.flushed > 0) {
+            clearDirtyChatPath(conflict.path, true);
             showToast('已强制移入云端回收站');
         } else {
             showToast('强制移入回收站失败，请稍后重试');
@@ -1731,8 +1870,7 @@ async function resolveRemoteTombstoneConflict(tombstoneId, action) {
             }
             if (!deleteOk) return;
             delete bucket.fileRevisions[item.path];
-            state.dirtyChatPaths.delete(item.path);
-            saveDirtyState();
+            clearDirtyChatPath(item.path, true);
         } finally {
             state.isApplyingRemoteDelete = false;
         }
@@ -1993,6 +2131,7 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
     state.lastError = '';
     state.tombstoneConflictNote = '';
     state.remoteTombstoneConflicts = [];
+    if (action !== 'pull' || isManual) state.unverifiedChatPaths = [];
     if (isManual) state.lastSyncBanner = null;
     state.statusTone = 'syncing';
     state.statusText = action === 'pull' ? '拉取中' : action === 'push' ? '上传中' : '同步中';
@@ -2073,7 +2212,7 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
         const pushIds = action === 'pull' ? [] : currentScope();
         const pushStartSnap = snapshotDirtySeqs(pushIds);
         const pushed = pushIds.length ? await checked('push', pushIds) : null;
-        const verified = await verifyChatRevisions(serverId, currentScope(), jobPaths);
+        const verified = await verifyChatRevisions(serverId, currentScope(), jobPaths, Boolean(pushed));
         ensureTarget();
         if (pushed) {
             pushedFilesTotal = pushed.filesTotal;
@@ -2768,6 +2907,23 @@ function renderSyncTab(server) {
             `;
         })()}
 
+        ${state.unverifiedChatPaths.length > 0 ? `
+            <div class="ttcs-card" style="border-color: rgba(245,166,35,0.45); background: rgba(245,166,35,0.09);">
+                <div class="ttcs-section-title" style="color:#f7bc54;">聊天哈希核验未通过（${state.unverifiedChatPaths.length} 项）</div>
+                <div class="ttcs-muted">为防止旧版本覆盖新内容，检测到本机与云端不一致时已暂缓拉取。可按文件原因一键解除拦截：</div>
+                ${state.unverifiedChatPaths.map((item) => `
+                    <div class="ttcs-hist-item" style="margin-top:6px;">
+                        <div style="font-size:12px;"><strong>${escapeHtml(formatHistoryFileName(item.path))}</strong></div>
+                        <div class="ttcs-muted" style="font-size:11px;">${escapeHtml(item.reason)}</div>
+                        <div class="ttcs-actions" style="margin-top:5px;">
+                            <button type="button" class="ttcs-btn" data-unverified-pull="${escapeHtml(item.path)}" style="font-size:11px;padding:3px 8px;">解除拦截并拉取云端</button>
+                            <button type="button" class="ttcs-btn" data-unverified-dismiss="${escapeHtml(item.path)}" style="font-size:11px;padding:3px 8px;">仅忽略此拦截</button>
+                        </div>
+                    </div>
+                `).join('')}
+            </div>
+        ` : ''}
+
         ${isFirstTimeSync ? `
             <div class="ttcs-card" style="border-color: rgba(96,165,250,0.35); background: rgba(59,130,246,0.08);">
                 <div class="ttcs-section-title" style="color:#bfdbfe;">首次同步两步建议</div>
@@ -3461,6 +3617,18 @@ function bindPanelInteractions() {
             const srv = getSelectedServer();
             const opId = btn.getAttribute('data-conflict-force') || '';
             if (srv && opId) resolveDeleteConflict(srv.server_device_id, opId, 'force_trash');
+        });
+    });
+    panelEl.querySelectorAll('[data-unverified-pull]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const relPath = btn.getAttribute('data-unverified-pull') || '';
+            if (relPath) resolveUnverifiedChatPath(relPath, 'pull_cloud');
+        });
+    });
+    panelEl.querySelectorAll('[data-unverified-dismiss]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const relPath = btn.getAttribute('data-unverified-dismiss') || '';
+            if (relPath) resolveUnverifiedChatPath(relPath, 'dismiss');
         });
     });
     panelEl.querySelectorAll('[data-hist-toggle]').forEach((el) => {
