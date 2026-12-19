@@ -6,7 +6,7 @@
     "js": "index.js",
     "css": "style.css",
     "author": "hanabiovo",
-    "version": "0.9.9",
+    "version": "0.10.0",
     "homePage": "https://github.com/hanabiovo/tt-cloud-sync",
     "auto_update": true
 }

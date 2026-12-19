@@ -124,7 +124,7 @@ test('a non-chat push does not acknowledge unsent chat edits',async()=>{
 });
 test('zero-transfer upload alone cannot confirm an unsent local edit',async()=>{
   const x=await client();x.events.MESSAGE_EDITED();
-  x.env.respond=async()=>ok(0);await x.runSync('push');
+  x.env.respond=async()=>ok(0);await x.runSync('push','auto');
   assert.ok(x.hasUnpushedEdits() || x.state.offlineDirtyGuard);
 });
 test('unexpected report cannot clear the dirty state',async()=>{
@@ -280,7 +280,7 @@ test('push skipped older local file: preserve verified base, do not adopt cloud 
   assert.ok(!x.m.posts.some(p=>p.baseRevision===digest(150)),'zero-file push promoted remote hash to local deletion baseline');
 });
 test('a blocked chat-only upload must not show success',async()=>{
-  const x=await pair();x.m.failGet=true;await x.runSync('push');
+  const x=await pair();x.m.failGet=true;await x.runSync('push','auto');
   assert.equal(x.calls.length,0);assert.notEqual(x.state.lastSyncBanner?.ok,true);
 });
 test('blocked changes endpoint must not start an unbounded 2s retry loop',async()=>{
@@ -354,7 +354,7 @@ test('matching native JSONL bytes and remote digest confirm an edit and close th
 test('different local JSONL bytes retain the last verified version even on successful transfer',async()=>{
   const x=await pair();const path=oldPath.replace('old.jsonl','current.jsonl');
   x.m.changes=[];x.m.revisions={[path]:digest(150)};x.events.MESSAGE_EDITED();
-  await x.runSync('push');
+  await x.runSync('push','auto');
   assert.equal(x.state.serverBuckets.A.fileRevisions[path],digest(100));
   assert.equal(x.m.readers.size,0);assert.equal(x.hasUnpushedEdits(),true);
 });
@@ -563,7 +563,7 @@ test('resolveUnverifiedChatPath dismiss clears blocked path without pulling',asy
   const curPath=oldPath.replace('old.jsonl','current.jsonl');
   x.m.changes=[];x.m.revisions={[curPath]:digest(150)};
   x.events.MESSAGE_EDITED();
-  await x.runSync('push');
+  await x.runSync('both');
   assert.equal(x.state.unverifiedChatPaths.length,1);
   const callsBefore=x.calls.length;
   await x.resolveUnverifiedChatPath(curPath,'dismiss');
@@ -583,7 +583,7 @@ test('stale dirty chat path absent on both local and cloud auto-clears without w
   };
   x.state.dirtyChatPaths.add(ghostPath);
   x.state.dirtyDatasets['chat.character.history']={seq:1,uploadedSeq:0};
-  await x.runSync('push');
+  await x.runSync('both');
   assert.equal(x.state.dirtyChatPaths.has(ghostPath),false);
   assert.equal(x.hasUnpushedEdits(['chat.character.history']),false);
   assert.equal(x.state.serverBuckets.A.fileRevisions[ghostPath],undefined);
@@ -601,5 +601,23 @@ test('resolveDeleteConflict keep_cloud clears dirtyChatPaths so follow-up pull r
   assert.equal(x.hasUnpushedEdits(['chat.character.history']),false);
   assert.ok(x.calls.some(c=>c.cmd==='tt_sync_pull'));
 });
+test('manual push runs pure upload without pulling or blocking on tombstones/deleteConflicts/hash mismatch',async()=>{
+  const x=await pair();
+  const curPath=oldPath.replace('old.jsonl','current.jsonl');
+  x.m.failGet=true; // /changes endpoint down
+  x.m.revisions={[curPath]:digest(150)}; // hash mismatch vs local 100
+  x.state.serverBuckets.A.deleteConflicts=[{opId:'c1',path:oldPath,error:'conflict'}];
+  x.events.MESSAGE_EDITED();
+  await x.runSync('push','手动');
+  // Pure push ran, no pull, green banner, no unverified block, dirty state cleared
+  assert.deepEqual(x.calls.map(c=>c.cmd),['tt_sync_push']);
+  assert.equal(x.state.lastSyncBanner.ok,true);
+  assert.equal(x.state.statusText,'已同步');
+  assert.equal(x.state.unverifiedChatPaths.length,0);
+  assert.equal(x.hasUnpushedEdits(['chat.character.history']),false);
+  // Verified delete baseline was NOT overwritten with mismatched cloud digest
+  assert.equal(x.state.serverBuckets.A.fileRevisions[curPath],digest(100));
+});
+
 
 

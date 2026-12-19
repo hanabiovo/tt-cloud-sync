@@ -1,4 +1,4 @@
-// TT Cloud Sync (tt-cloud-sync) v0.9.9
+// TT Cloud Sync (tt-cloud-sync) v0.10.0
 // Single-source-of-truth cloud sync frontend extension for TauriTavern (powered by TT-Sync).
 
 const STORAGE_CONFIG_KEY = 'tt_cloud_sync_config_v1';
@@ -2156,17 +2156,19 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
     };
 
     try {
+        const manualPushOnly = action === 'push' && isManual;
         let pushedFilesTotal = 0;
         const blocked = new Set();
         const hasChat = effectiveIds.some(id => CHAT_DATASETS.includes(id));
         const bucket = getServerBucket(serverId);
         const pending = () => {
+            if (manualPushOnly) return;
             for (const item of [...bucket.pendingDeletes, ...bucket.deleteConflicts]) {
                 const id = inferDatasetIdFromPath(item.path);
                 if (effectiveIds.includes(id)) blocked.add(id);
             }
         };
-        if (hasChat && isHistoryApiConfigured()) {
+        if (!manualPushOnly && hasChat && isHistoryApiConfigured()) {
             await flushPendingDeletes(serverId, '', effectiveIds);
             ensureTarget();
             pending();
@@ -2178,7 +2180,7 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
                 state.tombstoneConflictNote = '本机版本与删除记录无法核对，请选择按云端删除本机副本，或保留本机副本以解除阻塞：';
             }
             pending();
-        } else if (hasChat) {
+        } else if (!manualPushOnly && hasChat) {
             pending();
         }
         const currentScope = () => {
@@ -2212,11 +2214,18 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
         const pushIds = action === 'pull' ? [] : currentScope();
         const pushStartSnap = snapshotDirtySeqs(pushIds);
         const pushed = pushIds.length ? await checked('push', pushIds) : null;
-        const verified = await verifyChatRevisions(serverId, currentScope(), jobPaths, Boolean(pushed));
+        const verified = await verifyChatRevisions(serverId, currentScope(), jobPaths, Boolean(pushed) && !manualPushOnly);
         ensureTarget();
         if (pushed) {
             pushedFilesTotal = pushed.filesTotal;
-            confirmUpload(pushStartSnap, pushIds, pushed, verified);
+            if (manualPushOnly) {
+                // Manual push is an explicit user-triggered upload: clear pending dirty state for pushed datasets
+                // without turning red or blocking; fileRevisions was still updated only for hash-verified files.
+                acknowledgeUploadedSeqs(pushStartSnap, pushIds);
+                state.unverifiedChatPaths = state.unverifiedChatPaths.filter((item) => !pushIds.includes(item.datasetId));
+            } else {
+                confirmUpload(pushStartSnap, pushIds, pushed, verified);
+            }
         }
         // Finish a deferred pull only after upload confirmation.
         if (action === 'both' && deferred.length) {
@@ -2232,7 +2241,7 @@ async function runSync(action = 'both', triggerLabel = '手动', retryAttempt = 
         const active = currentScope();
         followScope = active.filter(id => (state.dirtyDatasets[id]?.seq || 0) > (startSeq[id] || 0));
         syncSucceeded = active.length > 0;
-        const pendingEdits = hasUnpushedEdits(active);
+        const pendingEdits = manualPushOnly ? false : hasUnpushedEdits(active);
         partial = blocked.size > 0 || pendingEdits;
         state.statusTone = partial ? 'pending' : 'idle';
         state.statusText = blocked.size ? '同步受阻' : pendingEdits ? '待确认' : '已同步';
@@ -2865,7 +2874,7 @@ function renderSyncTab(server) {
         ${state.offlineDirtyGuard && !autoPullScope(activeIds).length ? `
             <div class="ttcs-card" style="border-color: rgba(245,166,35,0.45); background: rgba(245,166,35,0.09);">
                 <div class="ttcs-section-title" style="color:#f7bc54;">已暂停自动拉取（防离线覆盖）</div>
-                <div class="ttcs-muted">检测到断网/网络波动期间本机有未上传的改动，为避免恢复联网时被另一端自动覆盖，已暂停自动拉取。确认后点击「立即同步」或「仅上传」即可恢复。</div>
+                <div class="ttcs-muted">检测到断网/网络波动期间本机有未上传的改动，为避免恢复联网时被另一端自动覆盖，已暂停自动拉取。确认后点击「上传到云端」或「双向同步」即可恢复。</div>
             </div>
         ` : ''}
 
@@ -2928,18 +2937,18 @@ function renderSyncTab(server) {
             <div class="ttcs-card" style="border-color: rgba(96,165,250,0.35); background: rgba(59,130,246,0.08);">
                 <div class="ttcs-section-title" style="color:#bfdbfe;">首次同步两步建议</div>
                 <div class="ttcs-muted">
-                    <div>1. 在「范围」选 <strong>全量搬家</strong>，先在数据最全的设备上点 <strong>仅上传</strong>，再到新设备点 <strong>仅拉取</strong> 完成配平。</div>
-                    <div style="margin-top:3px;">2. 配平后切回 <strong>日常同步</strong> 或 <strong>仅聊天</strong>，再开启下方无感自动同步。</div>
+                    <div>1. 在「范围」选 <strong>全量搬家</strong>，先在数据最全的设备上点 <strong>上传到云端</strong>，再到新设备点 <strong>从云端拉取</strong> 完成配平。</div>
+                    <div style="margin-top:3px;">2. 配平后切回 <strong>日常同步</strong> 或 <strong>仅聊天</strong>，按需开启下方无感自动同步。</div>
                 </div>
             </div>
         ` : ''}
 
         <div class="ttcs-actions">
-            <button type="button" class="ttcs-btn ttcs-btn-primary" id="ttcs-btn-both" title="先拉取云端更新，再上传本机改动" ${state.isSyncing ? 'disabled' : ''}>
-                ${state.isSyncing ? '同步进行中...' : '立即同步'}
+            <button type="button" class="ttcs-btn ttcs-btn-primary" id="ttcs-btn-push" title="直接将本机所选范围上传到云端（不拉取、不删除云端文件）" ${state.isSyncing ? 'disabled' : ''}>
+                ${state.isSyncing && state.activeDirection === 'push' ? '上传中...' : '上传到云端'}
             </button>
-            <button type="button" class="ttcs-btn" id="ttcs-btn-pull" ${state.isSyncing ? 'disabled' : ''}>仅拉取</button>
-            <button type="button" class="ttcs-btn" id="ttcs-btn-push" ${state.isSyncing ? 'disabled' : ''}>仅上传</button>
+            <button type="button" class="ttcs-btn" id="ttcs-btn-pull" title="从云端拉取最新数据到本机" ${state.isSyncing ? 'disabled' : ''}>从云端拉取</button>
+            <button type="button" class="ttcs-btn" id="ttcs-btn-both" title="先拉取云端更新，再上传本机改动" ${state.isSyncing ? 'disabled' : ''}>双向同步</button>
         </div>
 
         <div id="ttcs-live-progress"></div>
@@ -3016,7 +3025,7 @@ function renderSyncTab(server) {
                     </div>
                 </div>
             ` : `
-                <div class="ttcs-muted" style="font-size:11.5px;">当前为纯手动模式，建议先点击「立即同步」跑通后再开启。</div>
+                <div class="ttcs-muted" style="font-size:11.5px;">当前为纯手动模式，可随时点击「上传到云端」或「从云端拉取」按需同步。</div>
             `}
         </div>
 
